@@ -8,3 +8,7 @@ repository.workspace = true
 description = "Core pure-Rust market microstructure econometrics library (zero external dependencies)"
 
 [dependencies]
+
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
