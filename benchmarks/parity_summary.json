@@ -1,0 +1,142 @@
+{
+  "rust_binary": "/tmp/rust-econ-fleet/target/release/microstruct",
+  "tolerance": 1e-08,
+  "all_passed": true,
+  "parity": {
+    "parity.csv": {
+      "passed": true,
+      "families": [
+        "discovery",
+        "panel_liquidity",
+        "panel_pin"
+      ],
+      "missing_in_rust": [],
+      "missing_in_python": [],
+      "n_fields_compared": 1437,
+      "max_abs_diff": 5.587935447692871e-09,
+      "max_abs_field": "panel_pin.assets[12].kernel_log_likelihood",
+      "max_rel_diff": 7.452146581060449e-13,
+      "max_rel_field": "panel_pin.assets[18].log_likelihood",
+      "n_failures": 0,
+      "failures_sample": []
+    },
+    "parity_hf.csv": {
+      "passed": true,
+      "families": [
+        "liquidity",
+        "volatility",
+        "vpin"
+      ],
+      "missing_in_rust": [],
+      "missing_in_python": [],
+      "n_fields_compared": 51,
+      "max_abs_diff": 2.262368070660159e-11,
+      "max_abs_field": "vpin.trailing_volume_discarded",
+      "max_rel_diff": 8.117893293344003e-14,
+      "max_rel_field": "liquidity.abdi_ranaldo_two_day",
+      "n_failures": 0,
+      "failures_sample": []
+    },
+    "parity_discovery.csv": {
+      "passed": true,
+      "families": [
+        "discovery"
+      ],
+      "missing_in_rust": [],
+      "missing_in_python": [],
+      "n_fields_compared": 52,
+      "max_abs_diff": 9.414691248821327e-14,
+      "max_abs_field": "discovery.psi[1]",
+      "max_rel_diff": 8.619534791156217e-14,
+      "max_rel_field": "discovery.shares[1].gonzalo_granger",
+      "n_failures": 0,
+      "failures_sample": []
+    }
+  },
+  "benchmarks": {
+    "scale.csv": {
+      "n_rows": 500000,
+      "n_assets": 500,
+      "threads": 16,
+      "rust_io_ms": 215.463882,
+      "rust_median_warm_ms": 23.812095,
+      "rust_median_e2e_ms": 239.275977,
+      "python_io_ms": 51.16163700586185,
+      "python_median_compute_ms": 107.10311000002548,
+      "python_median_e2e_ms": 138.14624299993739,
+      "python_peak_rss_mb": 337.27734375,
+      "speedup_compute": 4.497844897730564,
+      "speedup_e2e": 0.5773510769112329,
+      "parity_passed": true,
+      "n_fields_compared": 25,
+      "max_abs_diff": 5.811323644522304e-17,
+      "max_abs_field": "panel_liquidity.abdi_ranaldo_two_day_summary.min",
+      "max_rel_diff": 5.811323644522304e-17,
+      "max_rel_field": "panel_liquidity.abdi_ranaldo_two_day_summary.min",
+      "failures_sample": []
+    },
+    "scale_hf.csv": {
+      "n_rows": 200000,
+      "n_assets": 1,
+      "threads": 16,
+      "rust_io_ms": 71.717791,
+      "rust_median_warm_ms": 43.605783,
+      "rust_median_e2e_ms": 115.323574,
+      "python_io_ms": 14.041937014553696,
+      "python_median_compute_ms": 109.92731800070032,
+      "python_median_e2e_ms": 125.16064697410911,
+      "python_peak_rss_mb": 337.27734375,
+      "speedup_compute": 2.5209343907596,
+      "speedup_e2e": 1.085299758175281,
+      "parity_passed": true,
+      "n_fields_compared": 43,
+      "max_abs_diff": 3.637978807091713e-12,
+      "max_abs_field": "vpin.trailing_volume_discarded",
+      "max_rel_diff": 3.4927572986620525e-15,
+      "max_rel_field": "liquidity.abdi_ranaldo_two_day",
+      "failures_sample": []
+    },
+    "scale_pin.csv": {
+      "n_rows": 25000,
+      "n_assets": 100,
+      "threads": 16,
+      "rust_io_ms": 2.553093,
+      "rust_median_warm_ms": 275.936013,
+      "rust_median_e2e_ms": 278.489106,
+      "python_io_ms": 2.5392769894097,
+      "python_median_compute_ms": 35244.32376000914,
+      "python_median_e2e_ms": 35246.41530201188,
+      "python_peak_rss_mb": 337.27734375,
+      "speedup_compute": 127.72643692582866,
+      "speedup_e2e": 126.56299489866538,
+      "parity_passed": true,
+      "n_fields_compared": 10,
+      "max_abs_diff": 1.862645149230957e-09,
+      "max_abs_field": "panel_pin.log_likelihood_summary.min",
+      "max_rel_diff": 6.086360117902527e-13,
+      "max_rel_field": "panel_pin.log_likelihood_summary.min",
+      "failures_sample": []
+    },
+    "scale_discovery.csv": {
+      "n_rows": 40000,
+      "n_assets": 1,
+      "threads": 16,
+      "rust_io_ms": 10.196273,
+      "rust_median_warm_ms": 81.122257,
+      "rust_median_e2e_ms": 91.31853000000001,
+      "python_io_ms": 6.610823998926207,
+      "python_median_compute_ms": 266.4379019988701,
+      "python_median_e2e_ms": 284.36299398890696,
+      "python_peak_rss_mb": 337.27734375,
+      "speedup_compute": 3.2843995205763328,
+      "speedup_e2e": 3.113968150701801,
+      "parity_passed": true,
+      "n_fields_compared": 34,
+      "max_abs_diff": 8.393286066166183e-14,
+      "max_abs_field": "discovery.shares[0].gonzalo_granger",
+      "max_rel_diff": 4.742506820410142e-14,
+      "max_rel_field": "discovery.psi[2]",
+      "failures_sample": []
+    }
+  }
+}

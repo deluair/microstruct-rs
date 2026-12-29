@@ -1,0 +1,95 @@
+{
+  "seed": 42,
+  "generated_utc": "2026-12-29T09:49:36Z",
+  "binance_source_dir": "/home/dulal/finobservatory/data/binance_klines/interval=1m",
+  "datasets": {
+    "parity.csv": {
+      "source": "synthetic (seed=42)",
+      "rows": 12500,
+      "assets": 50,
+      "days_per_asset": 250,
+      "bytes": 2206246,
+      "sha256": "0f28c7cb729a1c94128f8814c1554b572efbfda915e71ce1018eeb71833db20b"
+    },
+    "scale.csv": {
+      "source": "synthetic (seed=42)",
+      "rows": 500000,
+      "assets": 500,
+      "days_per_asset": 1000,
+      "bytes": 55722608,
+      "sha256": "1f561690c130b9e9ef4f0fcec1aadb594dedfc1e36bf17164cffa077e6648c35"
+    },
+    "scale_pin.csv": {
+      "source": "synthetic (seed=42)",
+      "rows": 25000,
+      "assets": 100,
+      "days_per_asset": 250,
+      "bytes": 633302,
+      "sha256": "bf85263133a2b91064c6cc32d59b42a1e42b5b1b32123c390419771638037334"
+    },
+    "parity_hf.csv": {
+      "source": "real Binance Spot 1m klines (BTCUSDT) from data.binance.vision",
+      "source_files": [
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=08/data.parquet",
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=09/data.parquet",
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=10/data.parquet",
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=11/data.parquet",
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=12/data.parquet"
+      ],
+      "symbol": "BTCUSDT",
+      "rows": 10000,
+      "first_timestamp": "2025-12-25T01:20:00Z",
+      "last_timestamp": "2025-12-31T23:59:00Z",
+      "bytes": 1246530,
+      "sha256": "824de620d6bd9c7ad05edb0f5bb94c2c4869141d204572b28ba6743b6946521c"
+    },
+    "scale_hf.csv": {
+      "source": "real Binance Spot 1m klines (BTCUSDT) from data.binance.vision",
+      "source_files": [
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=08/data.parquet",
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=09/data.parquet",
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=10/data.parquet",
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=11/data.parquet",
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=12/data.parquet"
+      ],
+      "symbol": "BTCUSDT",
+      "rows": 200000,
+      "first_timestamp": "2025-08-15T02:40:00Z",
+      "last_timestamp": "2025-12-31T23:59:00Z",
+      "bytes": 22258354,
+      "sha256": "51fad1e1e0c19a02a2269e91fd8443f2642dea1f27a16a0a49890a68ef427547"
+    },
+    "parity_discovery.csv": {
+      "source": "real Binance Spot 1m synchronous log-prices (BTCUSDT/BTCUSDC/BTCFDUSD)",
+      "source_files": [
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=12/data.parquet"
+      ],
+      "venues": [
+        "BTCUSDT",
+        "BTCUSDC",
+        "BTCFDUSD"
+      ],
+      "rows": 5000,
+      "first_timestamp": "2025-12-28T12:40:00Z",
+      "last_timestamp": "2025-12-31T23:59:00Z",
+      "bytes": 388400,
+      "sha256": "ce8c302c3e59ae39236536f10edb98e877c10deea42f1874eee920ac5e12eb99"
+    },
+    "scale_discovery.csv": {
+      "source": "real Binance Spot 1m synchronous log-prices (BTCUSDT/BTCUSDC/BTCFDUSD)",
+      "source_files": [
+        "/home/dulal/finobservatory/data/binance_klines/interval=1m/year=2025/month=12/data.parquet"
+      ],
+      "venues": [
+        "BTCUSDT",
+        "BTCUSDC",
+        "BTCFDUSD"
+      ],
+      "rows": 40000,
+      "first_timestamp": "2025-12-04T05:20:00Z",
+      "last_timestamp": "2025-12-31T23:59:00Z",
+      "bytes": 3106915,
+      "sha256": "a1d3026350df17ae6d1f73c476cd4fa6b3f842d4baff23a4895f6be5fb758bef"
+    }
+  }
+}

@@ -1,0 +1,13 @@
+# Rust build artifacts
+/target
+Cargo.lock
+
+# Benchmark datasets (keep repo lightweight; generated/staged locally)
+benchmarks/data/*.csv
+
+# Logs, prompts, and Python caches
+*.log
+.prompts/
+__pycache__/
+*.pyc
+.DS_Store

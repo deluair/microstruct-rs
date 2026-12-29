@@ -1,0 +1,15 @@
+[package]
+name = "microstruct-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-dependency command-line interface for microstruct-rs market microstructure estimators"
+
+[[bin]]
+name = "microstruct"
+path = "src/main.rs"
+
+[dependencies]
+microstruct-core = { path = "../microstruct-core" }

@@ -1,0 +1,19 @@
+[workspace]
+members = [
+    "crates/microstruct-core",
+    "crates/microstruct-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+repository = "https://github.com/deluair/microstruct-rs"
+description = "Market microstructure econometrics in pure base Rust: PIN/VPIN MLE, Roll/Corwin-Schultz/Abdi-Ranaldo/Amihud liquidity, Hasbrouck/Gonzalo-Granger VECM price discovery, and Parzen Realized Kernel & Bipower Variation"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
