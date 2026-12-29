@@ -274,6 +274,67 @@ fn run_pipeline(
 
 ---
 
+## Python, R & Stata Wrappers (Zero Extra Crates)
+
+Researchers can call the compiled `microstruct` binary directly from Python, R, or Stata without adding PyO3, extendr, or any external Rust/SSC dependencies. All three wrappers automatically locate the compiled executable (`bin_path` / `bin()` → `MICROSTRUCT_BIN` → `$CARGO_TARGET_DIR` → `target/release/microstruct` → `PATH`) and marshal tables via temporary CSV/JSON files.
+
+### Python (`wrappers/python/microstruct_py.py`)
+
+Requires only Python stdlib + `numpy` (optional `pandas.DataFrame` support via duck-typing). Returns structured dictionaries with `np.ndarray` (`float64`) fields (`params`, `se_params`, `spreads`, `matrix`, `hasbrouck_mid`, `gonzalo_granger`, `shares_matrix`, `variation_vector`, `summary_vector`):
+
+```python
+import sys
+sys.path.insert(0, "wrappers/python")
+import microstruct_py as ms
+
+pin = ms.estimate_pin("benchmarks/data/scale_pin.csv", panel=True, threads=4)   # pin["pin"], pin["params"] (N x 5)
+liq = ms.estimate_liquidity("benchmarks/data/parity.csv", panel=True)           # liq["matrix"] (N x 5)
+pd  = ms.estimate_discovery("benchmarks/data/parity_discovery.csv", bic=5)      # pd["shares_matrix"] (V x 5)
+vol = ms.estimate_volatility("benchmarks/data/parity_hf.csv", kernel="parzen")  # vol["variation_vector"]
+vp  = ms.estimate_vpin("benchmarks/data/parity_hf.csv", bucket_volume=100, window=50)
+```
+
+Verify the bundled doctests and end-to-end example:
+
+```bash
+python3 -m doctest -v wrappers/python/microstruct_py.py
+python3 wrappers/python/microstruct_py.py
+```
+
+### R (`wrappers/r/microstruct.R`)
+
+Uses `data.table::fwrite` for high-speed CSV marshaling and a built-in pure base-R RFC-8259 JSON parser (with automatic `jsonlite` fast-path if installed). Returns tidy R lists and `data.frame`s:
+
+```r
+source("wrappers/r/microstruct.R")
+
+pin <- microstruct_pin("benchmarks/data/scale_pin.csv", panel = TRUE, threads = 4L)
+liq <- microstruct_liquidity(daily_dt, panel = TRUE, overnight = "additive")
+pd  <- microstruct_discovery(venues_dt, bic = 5L)   # pd$shares is a tidy data.frame
+vol <- microstruct_volatility(hf_dt, kernel = "parzen")
+vp  <- microstruct_vpin(hf_dt, bucket_volume = 100, window = 50L)
+```
+
+### Stata (`wrappers/stata/microstruct.ado`)
+
+Wraps `microstruct` via `export delimited` to a temporary CSV + `shell`, parses JSON natively in built-in Mata (zero SSC dependencies), posts estimation results to `e()` (including `e(b)`, `e(V)`, `e(shares)`, and `e(panel_results)`), and mirrors all numeric scalars into `r()`:
+
+```stata
+adopath ++ "wrappers/stata"
+
+microstruct pin buys sells, threads(4)
+display e(pin) " (SE = " r(se_pin) ")"
+
+microstruct liquidity open high low close volume, panel(asset) date(date) saving(spreads.csv) replace
+microstruct discovery lp_nyse lp_nasdaq lp_bats, bic(5)
+matrix list e(shares)
+
+microstruct volatility close, kernel(parzen)
+display e(rk) " | Jump Z_ratio = " r(z_ratio)
+```
+
+---
+
 ## Numerical Parity & Verification
 
 Every estimator targets a strict **`1e-8`** parity tolerance across independent Python (NumPy/SciPy/pandas), R 4.6.2 (`data.table`), and StataNow 19.5 SE implementations.
