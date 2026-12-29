@@ -2,7 +2,7 @@
   "repo": "microstruct-rs",
   "crate": "microstruct",
   "domain": "finance",
-  "measured_at_utc": "2026-12-29T09:49:35Z",
+  "measured_at_utc": "2026-12-29T17:39:53Z",
   "primary_host": "b1",
   "engines": {
     "rust_b1": null,
@@ -2314,16 +2314,16 @@
           ]
         }
       },
-      "parity_ms": 2932,
-      "parity_io_ms": 11.00000000000001,
-      "parity_compute_ms": 2921.0000000000005,
-      "scale_ms_median": 157.00000000000003,
+      "parity_ms": 1722.0000000000002,
+      "parity_io_ms": 5.999999999999978,
+      "parity_compute_ms": 1716.0000000000002,
+      "scale_ms_median": 107.0000000000002,
       "scale_runs_ms": [
-        208.99999999999963,
-        136.0000000000001,
-        157.00000000000003
+        161.00000000000003,
+        107.0000000000002,
+        101.99999999999987
       ],
-      "scale_io_ms": 23.00000000000013,
+      "scale_io_ms": 18.999999999999908,
       "scale_n": 500000,
       "scale_metrics": {
         "panel_liquidity": {
@@ -2373,7 +2373,7 @@
       "datasets": {
         "parity_hf.csv": {
           "io_ms": 8.000000000000007,
-          "compute_ms": 91.99999999999963,
+          "compute_ms": 56.00000000000005,
           "estimates": {
             "liquidity": {
               "n_obs": 10000,
@@ -2444,8 +2444,8 @@
           }
         },
         "parity_discovery.csv": {
-          "io_ms": 5.999999999999783,
-          "compute_ms": 18.000000000000238,
+          "io_ms": 6.999999999999673,
+          "compute_ms": 12.00000000000001,
           "estimates": {
             "discovery": {
               "n_venues": 3,
@@ -2534,7 +2534,7 @@
           }
         }
       },
-      "total_elapsed_ms": 3608
+      "total_elapsed_ms": 2215.9999999999995
     },
     "rust_m5": {
       "command": "bench",
@@ -2543,53 +2543,60 @@
       "threads": 10,
       "n_rows": 500000,
       "n_assets": 500,
-      "io_ms": 148.784,
-      "cold_compute_ms": 12.17325,
-      "cold_e2e_ms": 160.957417,
+      "io_ms": 31.810541999999998,
+      "cold_compute_ms": 2.053458,
+      "cold_e2e_ms": 33.864334,
       "warm_runs_ms": [
-        11.069167,
-        10.763583,
-        10.919167
+        1.875958,
+        1.860541,
+        1.842375
       ],
-      "median_warm_ms": 10.919167,
-      "min_warm_ms": 10.763583,
-      "max_warm_ms": 11.069167,
-      "median_e2e_ms": 159.70316699999998,
-      "median_ms": 10.919167,
+      "median_warm_ms": 1.860541,
+      "min_warm_ms": 1.842375,
+      "max_warm_ms": 1.875958,
+      "median_e2e_ms": 33.671082999999996,
+      "median_ms": 1.860541,
+      "scale_ms_median": 1.860541,
+      "threads_scaling": {
+        "threads_1_ms": 9.8125,
+        "threads_n": 10,
+        "threads_n_ms": 1.860541,
+        "speedup": 5.274003636576673
+      },
       "estimates": {
         "panel_liquidity": {
           "n_assets": 500,
           "roll_spread_summary": {
             "count": 500,
-            "mean": 0.01313503052092056,
+            "mean": 0.013135030520920559,
             "median": 0.013550115054794514,
-            "std": 0.007032122656871982,
+            "std": 0.007032122656871983,
             "min": 0.0,
-            "max": 0.02729286947165433
+            "max": 0.027292869471654334
           },
           "corwin_schultz_summary": {
             "count": 500,
             "mean": 0.011440310524863138,
-            "median": 0.011094971690770655,
+            "median": 0.011094971690770648,
             "std": 0.004351588124768704,
-            "min": 0.0028177488070484373,
-            "max": 0.020990091524078696
+            "min": 0.0028177488070484312,
+            "max": 0.020990091524078686
           },
           "abdi_ranaldo_two_day_summary": {
             "count": 500,
-            "mean": 0.012377871952823194,
-            "median": 0.012003098915808825,
-            "std": 0.0043350905196317645,
-            "min": 0.0037717505778825135,
-            "max": 0.0232518951392462
+            "mean": 0.012377871952823196,
+            "median": 0.012003098915808828,
+            "std": 0.004335090519631763,
+            "min": 0.003771750577882457,
+            "max": 0.02325189513924619
           },
           "abdi_ranaldo_pooled_summary": {
             "count": 500,
-            "mean": 0.012844900257654324,
-            "median": 0.012791118348278013,
-            "std": 0.00660574909516639,
+            "mean": 0.012844900257654326,
+            "median": 0.012791118348278004,
+            "std": 0.006605749095166386,
             "min": 0.0,
-            "max": 0.025327719267717697
+            "max": 0.025327719267717725
           },
           "amihud_illiq_summary": {
             "count": 500,
@@ -2605,16 +2612,16 @@
     "stata_mm4": {
       "engine": "StataNow 19.5 SE",
       "stata_version": "19.5",
-      "parity_ms": 5453.0,
-      "parity_io_ms": 317.0,
-      "parity_compute_ms": 5136.0,
-      "scale_ms_median": 166.0,
+      "parity_ms": 5007.0,
+      "parity_io_ms": 291.0,
+      "parity_compute_ms": 4716.0,
+      "scale_ms_median": 169.0,
       "scale_runs_ms": [
-        166.0,
-        165.0,
-        171.0
+        170.0,
+        167.0,
+        169.0
       ],
-      "scale_io_ms": 933.0,
+      "scale_io_ms": 924.0,
       "scale_n": 500000,
       "scale_note": null,
       "parity_metrics": {
@@ -4966,8 +4973,8 @@
       },
       "datasets": {
         "parity_hf.csv": {
-          "io_ms": 47.0,
-          "compute_ms": 16.0,
+          "io_ms": 42.0,
+          "compute_ms": 17.0,
           "estimates": {
             "liquidity": {
               "n_obs": 10000,
@@ -5038,7 +5045,7 @@
           }
         },
         "parity_discovery.csv": {
-          "io_ms": 20.0,
+          "io_ms": 15.0,
           "compute_ms": 34.0,
           "estimates": {
             "discovery": {
@@ -5128,7 +5135,7 @@
           }
         }
       },
-      "total_elapsed_ms": 7250.999999999999
+      "total_elapsed_ms": 6757.000000000001
     },
     "rust_mm4": {
       "command": "bench",
@@ -5137,53 +5144,60 @@
       "threads": 10,
       "n_rows": 500000,
       "n_assets": 500,
-      "io_ms": 120.772042,
-      "cold_compute_ms": 7.153459,
-      "cold_e2e_ms": 127.925709,
+      "io_ms": 33.204125,
+      "cold_compute_ms": 2.6917500000000003,
+      "cold_e2e_ms": 35.895958,
       "warm_runs_ms": [
-        6.3025,
-        6.204833,
-        6.210333
+        2.60875,
+        2.575542,
+        2.5743329999999998
       ],
-      "median_warm_ms": 6.210333,
-      "min_warm_ms": 6.204833,
-      "max_warm_ms": 6.3025,
-      "median_e2e_ms": 126.982375,
-      "median_ms": 6.210333,
+      "median_warm_ms": 2.575542,
+      "min_warm_ms": 2.5743329999999998,
+      "max_warm_ms": 2.60875,
+      "median_e2e_ms": 35.779666999999996,
+      "median_ms": 2.575542,
+      "scale_ms_median": 2.575542,
+      "threads_scaling": {
+        "threads_1_ms": 9.405541999999999,
+        "threads_n": 10,
+        "threads_n_ms": 2.575542,
+        "speedup": 3.6518690046599893
+      },
       "estimates": {
         "panel_liquidity": {
           "n_assets": 500,
           "roll_spread_summary": {
             "count": 500,
-            "mean": 0.01313503052092056,
+            "mean": 0.013135030520920559,
             "median": 0.013550115054794514,
-            "std": 0.007032122656871982,
+            "std": 0.007032122656871983,
             "min": 0.0,
-            "max": 0.02729286947165433
+            "max": 0.027292869471654334
           },
           "corwin_schultz_summary": {
             "count": 500,
             "mean": 0.011440310524863138,
-            "median": 0.011094971690770655,
+            "median": 0.011094971690770648,
             "std": 0.004351588124768704,
-            "min": 0.0028177488070484373,
-            "max": 0.020990091524078696
+            "min": 0.0028177488070484312,
+            "max": 0.020990091524078686
           },
           "abdi_ranaldo_two_day_summary": {
             "count": 500,
-            "mean": 0.012377871952823194,
-            "median": 0.012003098915808825,
-            "std": 0.0043350905196317645,
-            "min": 0.0037717505778825135,
-            "max": 0.0232518951392462
+            "mean": 0.012377871952823196,
+            "median": 0.012003098915808828,
+            "std": 0.004335090519631763,
+            "min": 0.003771750577882457,
+            "max": 0.02325189513924619
           },
           "abdi_ranaldo_pooled_summary": {
             "count": 500,
-            "mean": 0.012844900257654324,
-            "median": 0.012791118348278013,
-            "std": 0.00660574909516639,
+            "mean": 0.012844900257654326,
+            "median": 0.012791118348278004,
+            "std": 0.006605749095166386,
             "min": 0.0,
-            "max": 0.025327719267717697
+            "max": 0.025327719267717725
           },
           "amihud_illiq_summary": {
             "count": 500,
@@ -5203,53 +5217,60 @@
       "threads": 10,
       "n_rows": 500000,
       "n_assets": 500,
-      "io_ms": 97.986166,
-      "cold_compute_ms": 8.488083,
-      "cold_e2e_ms": 106.474375,
+      "io_ms": 24.191750000000003,
+      "cold_compute_ms": 2.044375,
+      "cold_e2e_ms": 26.23625,
       "warm_runs_ms": [
-        6.448125,
-        6.360958,
-        6.414042
+        1.991333,
+        1.974417,
+        1.98475
       ],
-      "median_warm_ms": 6.414042,
-      "min_warm_ms": 6.360958,
-      "max_warm_ms": 6.448125,
-      "median_e2e_ms": 104.40020799999999,
-      "median_ms": 6.414042,
+      "median_warm_ms": 1.98475,
+      "min_warm_ms": 1.974417,
+      "max_warm_ms": 1.991333,
+      "median_e2e_ms": 26.176500000000004,
+      "median_ms": 1.98475,
+      "scale_ms_median": 1.98475,
+      "threads_scaling": {
+        "threads_1_ms": 9.258208999999999,
+        "threads_n": 10,
+        "threads_n_ms": 1.98475,
+        "speedup": 4.664672628794558
+      },
       "estimates": {
         "panel_liquidity": {
           "n_assets": 500,
           "roll_spread_summary": {
             "count": 500,
-            "mean": 0.01313503052092056,
+            "mean": 0.013135030520920559,
             "median": 0.013550115054794514,
-            "std": 0.007032122656871982,
+            "std": 0.007032122656871983,
             "min": 0.0,
-            "max": 0.02729286947165433
+            "max": 0.027292869471654334
           },
           "corwin_schultz_summary": {
             "count": 500,
             "mean": 0.011440310524863138,
-            "median": 0.011094971690770655,
+            "median": 0.011094971690770648,
             "std": 0.004351588124768704,
-            "min": 0.0028177488070484373,
-            "max": 0.020990091524078696
+            "min": 0.0028177488070484312,
+            "max": 0.020990091524078686
           },
           "abdi_ranaldo_two_day_summary": {
             "count": 500,
-            "mean": 0.012377871952823194,
-            "median": 0.012003098915808825,
-            "std": 0.0043350905196317645,
-            "min": 0.0037717505778825135,
-            "max": 0.0232518951392462
+            "mean": 0.012377871952823196,
+            "median": 0.012003098915808828,
+            "std": 0.004335090519631763,
+            "min": 0.003771750577882457,
+            "max": 0.02325189513924619
           },
           "abdi_ranaldo_pooled_summary": {
             "count": 500,
-            "mean": 0.012844900257654324,
-            "median": 0.012791118348278013,
-            "std": 0.00660574909516639,
+            "mean": 0.012844900257654326,
+            "median": 0.012791118348278004,
+            "std": 0.006605749095166386,
             "min": 0.0,
-            "max": 0.025327719267717697
+            "max": 0.025327719267717725
           },
           "amihud_illiq_summary": {
             "count": 500,
@@ -5269,18 +5290,19 @@
       "datasets": {
         "parity.csv": {
           "input": "/Volumes/m4ssd/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/parity.csv",
+          "n_rows": 12500,
           "runs": 1,
-          "io_ms": 4.344500019215047,
-          "cold_compute_ms": 6712.446832912974,
+          "io_ms": 4.170957952737808,
+          "cold_compute_ms": 5392.414834001102,
           "compute_runs_ms": [
-            6712.446832912974
+            5392.414834001102
           ],
-          "median_compute_ms": 6712.446832912974,
+          "median_compute_ms": 5392.414834001102,
           "e2e_runs_ms": [
-            6716.791332932189
+            5396.585791953839
           ],
-          "median_e2e_ms": 6716.791332932189,
-          "peak_rss_mb": 131.421875,
+          "median_e2e_ms": 5396.585791953839,
+          "peak_rss_mb": 131.453125,
           "estimates": {
             "panel_liquidity": {
               "n_assets": 50,
@@ -7586,18 +7608,19 @@
         },
         "parity_hf.csv": {
           "input": "/Volumes/m4ssd/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/parity_hf.csv",
+          "n_rows": 10000,
           "runs": 1,
-          "io_ms": 2.784583019092679,
-          "cold_compute_ms": 4.535833024419844,
+          "io_ms": 2.362750004976988,
+          "cold_compute_ms": 4.2982089798897505,
           "compute_runs_ms": [
-            4.535833024419844
+            4.2982089798897505
           ],
-          "median_compute_ms": 4.535833024419844,
+          "median_compute_ms": 4.2982089798897505,
           "e2e_runs_ms": [
-            7.320416043512523
+            6.660958984866738
           ],
-          "median_e2e_ms": 7.320416043512523,
-          "peak_rss_mb": 132.765625,
+          "median_e2e_ms": 6.660958984866738,
+          "peak_rss_mb": 132.796875,
           "estimates": {
             "liquidity": {
               "n_obs": 10000,
@@ -7669,18 +7692,19 @@
         },
         "parity_discovery.csv": {
           "input": "/Volumes/m4ssd/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/parity_discovery.csv",
+          "n_rows": 5000,
           "runs": 1,
-          "io_ms": 1.1808749986812472,
-          "cold_compute_ms": 8.004916016943753,
+          "io_ms": 1.0087080299854279,
+          "cold_compute_ms": 7.823791936971247,
           "compute_runs_ms": [
-            8.004916016943753
+            7.823791936971247
           ],
-          "median_compute_ms": 8.004916016943753,
+          "median_compute_ms": 7.823791936971247,
           "e2e_runs_ms": [
-            9.185791015625
+            8.832499966956675
           ],
-          "median_e2e_ms": 9.185791015625,
-          "peak_rss_mb": 134.25,
+          "median_e2e_ms": 8.832499966956675,
+          "peak_rss_mb": 134.296875,
           "estimates": {
             "discovery": {
               "n_venues": 3,
@@ -7770,22 +7794,23 @@
         },
         "scale.csv": {
           "input": "/Volumes/m4ssd/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/scale.csv",
+          "n_rows": 500000,
           "runs": 3,
-          "io_ms": 61.66066706646234,
-          "cold_compute_ms": 41.94825002923608,
+          "io_ms": 56.22120900079608,
+          "cold_compute_ms": 41.43170907627791,
           "compute_runs_ms": [
-            41.796250035986304,
-            42.466499959118664,
-            42.591125005856156
+            41.08729097060859,
+            41.01629194337875,
+            41.0803749691695
           ],
-          "median_compute_ms": 42.466499959118664,
+          "median_compute_ms": 41.0803749691695,
           "e2e_runs_ms": [
-            103.45691710244864,
-            104.127167025581,
-            104.2517920723185
+            97.30849997140467,
+            97.23750094417483,
+            97.30158396996558
           ],
-          "median_e2e_ms": 104.127167025581,
-          "peak_rss_mb": 272.609375,
+          "median_e2e_ms": 97.30158396996558,
+          "peak_rss_mb": 272.75,
           "estimates": {
             "panel_liquidity": {
               "n_assets": 500,
@@ -7834,22 +7859,23 @@
         },
         "scale_hf.csv": {
           "input": "/Volumes/m4ssd/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/scale_hf.csv",
+          "n_rows": 200000,
           "runs": 3,
-          "io_ms": 30.988250044174492,
-          "cold_compute_ms": 43.93404198344797,
+          "io_ms": 23.351166979409754,
+          "cold_compute_ms": 38.908999995328486,
           "compute_runs_ms": [
-            43.7993339728564,
-            44.034124934114516,
-            41.41608299687505
+            37.6847090665251,
+            37.61529107578099,
+            37.65974997077137
           ],
-          "median_compute_ms": 43.7993339728564,
+          "median_compute_ms": 37.65974997077137,
           "e2e_runs_ms": [
-            74.7875840170309,
-            75.02237497828901,
-            72.40433304104954
+            61.035876045934856,
+            60.96645805519074,
+            61.01091695018113
           ],
-          "median_e2e_ms": 74.7875840170309,
-          "peak_rss_mb": 286.84375,
+          "median_e2e_ms": 61.01091695018113,
+          "peak_rss_mb": 286.671875,
           "estimates": {
             "liquidity": {
               "n_obs": 200000,
@@ -7913,22 +7939,23 @@
         },
         "scale_pin.csv": {
           "input": "/Volumes/m4ssd/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/scale_pin.csv",
+          "n_rows": 25000,
           "runs": 3,
-          "io_ms": 2.6765420334413648,
-          "cold_compute_ms": 14225.933459005319,
+          "io_ms": 2.502750023268163,
+          "cold_compute_ms": 10761.989415972494,
           "compute_runs_ms": [
-            10661.279790918343,
-            10533.955459017307,
-            10492.428167024627
+            10694.741416955367,
+            10687.33208393678,
+            10710.913082933985
           ],
-          "median_compute_ms": 10533.955459017307,
+          "median_compute_ms": 10694.741416955367,
           "e2e_runs_ms": [
-            10663.956332951784,
-            10536.632001050748,
-            10495.104709058069
+            10697.244166978635,
+            10689.834833960049,
+            10713.415832957253
           ],
-          "median_e2e_ms": 10536.632001050748,
-          "peak_rss_mb": 286.84375,
+          "median_e2e_ms": 10697.244166978635,
+          "peak_rss_mb": 286.671875,
           "estimates": {
             "panel_pin": {
               "n_assets": 100,
@@ -7953,22 +7980,23 @@
         },
         "scale_discovery.csv": {
           "input": "/Volumes/m4ssd/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/scale_discovery.csv",
+          "n_rows": 40000,
           "runs": 3,
-          "io_ms": 6.2983749667182565,
-          "cold_compute_ms": 54.50841598212719,
+          "io_ms": 6.1970839742571115,
+          "cold_compute_ms": 53.84820909239352,
           "compute_runs_ms": [
-            52.69899999257177,
-            52.619250025600195,
-            52.73333401419222
+            52.69333301112056,
+            52.507624961435795,
+            52.61633300688118
           ],
-          "median_compute_ms": 52.69899999257177,
+          "median_compute_ms": 52.61633300688118,
           "e2e_runs_ms": [
-            58.99737495929003,
-            58.91762499231845,
-            59.03170898091048
+            58.89041698537767,
+            58.704708935692906,
+            58.81341698113829
           ],
-          "median_e2e_ms": 58.99737495929003,
-          "peak_rss_mb": 301.109375,
+          "median_e2e_ms": 58.81341698113829,
+          "peak_rss_mb": 293.5625,
           "estimates": {
             "discovery": {
               "n_venues": 3,
@@ -8032,7 +8060,15 @@
             }
           }
         }
-      }
+      },
+      "scale_n": 500000,
+      "scale_ms_median": 41.0803749691695,
+      "scale_io_ms": 56.22120900079608,
+      "scale_runs_ms": [
+        41.08729097060859,
+        41.01629194337875,
+        41.0803749691695
+      ]
     },
     "rust_ms5": {
       "command": "bench",
@@ -8041,53 +8077,60 @@
       "threads": 18,
       "n_rows": 500000,
       "n_assets": 500,
-      "io_ms": 75.820291,
-      "cold_compute_ms": 5.587375000000001,
-      "cold_e2e_ms": 81.40779099999999,
+      "io_ms": 15.015,
+      "cold_compute_ms": 1.002291,
+      "cold_e2e_ms": 16.017417,
       "warm_runs_ms": [
-        3.6930840000000003,
-        3.521209,
-        3.3457500000000002
+        0.904333,
+        0.8987080000000001,
+        0.884708
       ],
-      "median_warm_ms": 3.521209,
-      "min_warm_ms": 3.3457500000000002,
-      "max_warm_ms": 3.6930840000000003,
-      "median_e2e_ms": 79.3415,
-      "median_ms": 3.521209,
+      "median_warm_ms": 0.8987080000000001,
+      "min_warm_ms": 0.884708,
+      "max_warm_ms": 0.904333,
+      "median_e2e_ms": 15.913708,
+      "median_ms": 0.8987080000000001,
+      "scale_ms_median": 0.8987080000000001,
+      "threads_scaling": {
+        "threads_1_ms": 8.721375,
+        "threads_n": 18,
+        "threads_n_ms": 0.8987080000000001,
+        "speedup": 9.704347797059778
+      },
       "estimates": {
         "panel_liquidity": {
           "n_assets": 500,
           "roll_spread_summary": {
             "count": 500,
-            "mean": 0.01313503052092056,
+            "mean": 0.013135030520920559,
             "median": 0.013550115054794514,
-            "std": 0.007032122656871982,
+            "std": 0.007032122656871983,
             "min": 0.0,
-            "max": 0.02729286947165433
+            "max": 0.027292869471654334
           },
           "corwin_schultz_summary": {
             "count": 500,
             "mean": 0.011440310524863138,
-            "median": 0.011094971690770655,
+            "median": 0.011094971690770648,
             "std": 0.004351588124768704,
-            "min": 0.0028177488070484373,
-            "max": 0.020990091524078696
+            "min": 0.0028177488070484312,
+            "max": 0.020990091524078686
           },
           "abdi_ranaldo_two_day_summary": {
             "count": 500,
-            "mean": 0.012377871952823194,
-            "median": 0.012003098915808825,
-            "std": 0.0043350905196317645,
-            "min": 0.0037717505778825135,
-            "max": 0.0232518951392462
+            "mean": 0.012377871952823196,
+            "median": 0.012003098915808828,
+            "std": 0.004335090519631763,
+            "min": 0.003771750577882457,
+            "max": 0.02325189513924619
           },
           "abdi_ranaldo_pooled_summary": {
             "count": 500,
-            "mean": 0.012844900257654324,
-            "median": 0.012791118348278013,
-            "std": 0.00660574909516639,
+            "mean": 0.012844900257654326,
+            "median": 0.012791118348278004,
+            "std": 0.006605749095166386,
             "min": 0.0,
-            "max": 0.025327719267717697
+            "max": 0.025327719267717725
           },
           "amihud_illiq_summary": {
             "count": 500,
@@ -8111,6 +8154,6 @@
     "m4_rc": 0,
     "ms5_rc": 0,
     "r_err": "",
-    "stata_log_tail": "\n.     mata: _jb_ds.lines[_dc_comp_line] = \"      \" + json_esc(\"compute_ms\") + \"\n> : \" + json_num(`_dc_comp_ms') + \",\"\n.     display as text \"  parity_discovery: io=\" %9.2f `_dc_io_ms' \" ms | comput\n> e=\" %9.2f `_dc_comp_ms' \" ms\"\n  parity_discovery: io=    20.00 ms | compute=    34.00 ms\n. }\n\n. \n. timer off 99\n\n. quietly timer list 99\n\n. local _total_ms = r(t99) * 1000\n\n. \n. * ---------------------------------------------------------------------------\n. * 4. Assemble and Write Clean Valid JSON "
+    "stata_log_tail": "\n.     mata: _jb_ds.lines[_dc_comp_line] = \"      \" + json_esc(\"compute_ms\") + \"\n> : \" + json_num(`_dc_comp_ms') + \",\"\n.     display as text \"  parity_discovery: io=\" %9.2f `_dc_io_ms' \" ms | comput\n> e=\" %9.2f `_dc_comp_ms' \" ms\"\n  parity_discovery: io=    15.00 ms | compute=    34.00 ms\n. }\n\n. \n. timer off 99\n\n. quietly timer list 99\n\n. local _total_ms = r(t99) * 1000\n\n. \n. * ---------------------------------------------------------------------------\n. * 4. Assemble and Write Clean Valid JSON "
   }
 }

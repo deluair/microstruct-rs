@@ -195,6 +195,119 @@ pub fn realized_autocovariance(returns: &[f64], lag: usize) -> Result<f64> {
     Ok(neumaier_lag_cov_unchecked(returns, lag))
 }
 
+/// Computes 4 consecutive lag autocovariances `sum_{i in [start.max(h)..end]} r[i] * r[i - h]`
+/// for `h = h0..h0+4` in a single L1-blocked pass so `returns` is loaded once per 4 lags.
+#[inline]
+fn accumulate_lags4_range(
+    returns: &[f64],
+    h0: usize,
+    start: usize,
+    end: usize,
+    sums: &mut [f64; 4],
+    comps: &mut [f64; 4],
+) {
+    const BLOCK: usize = 256;
+    // Handle boundary region where only a subset of the 4 lags satisfies i >= h.
+    let aligned_start = start.max(h0 + 3);
+    let ramp_end = aligned_start.min(end);
+    for i in start..ramp_end {
+        let ri = returns[i];
+        for lane in 0..4 {
+            let h = h0 + lane;
+            if i >= h {
+                let term = ri * returns[i - h];
+                let s = sums[lane];
+                let t = s + term;
+                if s.abs() >= term.abs() {
+                    comps[lane] += (s - t) + term;
+                } else {
+                    comps[lane] += (term - t) + s;
+                }
+                sums[lane] = t;
+            }
+        }
+    }
+
+    let mut pos = aligned_start;
+    while pos < end {
+        let b_end = (pos + BLOCK).min(end);
+        let mut s0a = 0.0;
+        let mut s0b = 0.0;
+        let mut s1a = 0.0;
+        let mut s1b = 0.0;
+        let mut s2a = 0.0;
+        let mut s2b = 0.0;
+        let mut s3a = 0.0;
+        let mut s3b = 0.0;
+
+        let mut i = pos;
+        while i + 2 <= b_end {
+            let r0 = returns[i];
+            let r1 = returns[i + 1];
+            s0a += r0 * returns[i - h0];
+            s0b += r1 * returns[i + 1 - h0];
+            s1a += r0 * returns[i - (h0 + 1)];
+            s1b += r1 * returns[i + 1 - (h0 + 1)];
+            s2a += r0 * returns[i - (h0 + 2)];
+            s2b += r1 * returns[i + 1 - (h0 + 2)];
+            s3a += r0 * returns[i - (h0 + 3)];
+            s3b += r1 * returns[i + 1 - (h0 + 3)];
+            i += 2;
+        }
+        let mut b = [s0a + s0b, s1a + s1b, s2a + s2b, s3a + s3b];
+        if i < b_end {
+            let r = returns[i];
+            b[0] += r * returns[i - h0];
+            b[1] += r * returns[i - (h0 + 1)];
+            b[2] += r * returns[i - (h0 + 2)];
+            b[3] += r * returns[i - (h0 + 3)];
+        }
+        for lane in 0..4 {
+            let s = sums[lane];
+            let v = b[lane];
+            let t = s + v;
+            if s.abs() >= v.abs() {
+                comps[lane] += (s - t) + v;
+            } else {
+                comps[lane] += (v - t) + s;
+            }
+            sums[lane] = t;
+        }
+        pos = b_end;
+    }
+}
+
+/// Computes realized autocovariances for lags `1..=max_lag` on `returns[start..end]`
+/// using 4-lag cache-blocked tiling.
+fn compute_lag_covs_range(
+    returns: &[f64],
+    max_lag: usize,
+    start: usize,
+    end: usize,
+    out: &mut [f64],
+) {
+    let mut h = 1usize;
+    while h + 3 <= max_lag {
+        let mut sums = [0.0_f64; 4];
+        let mut comps = [0.0_f64; 4];
+        accumulate_lags4_range(returns, h, start, end, &mut sums, &mut comps);
+        for lane in 0..4 {
+            out[h - 1 + lane] = sums[lane] + comps[lane];
+        }
+        h += 4;
+    }
+    while h <= max_lag {
+        let s = start.max(h);
+        if s < end {
+            let len = end - s;
+            out[h - 1] = dot_unrolled4_compensated(&returns[s..end], &returns[s - h..s - h + len]);
+        } else {
+            out[h - 1] = 0.0;
+        }
+        h += 1;
+    }
+}
+
 fn estimate_rk_core(
     returns: &[f64],
     log_prices: &[f64],
@@ -335,58 +448,87 @@ fn estimate_rk_core(
     }
     .max(1);
 
-    let (weighted_sum, comp) =
-        if resolved_threads > 1 && max_lag_used >= 8 && n.saturating_mul(max_lag_used) >= 200_000 {
-            let n_workers = resolved_threads.min(max_lag_used);
-            let mut weighted_terms = vec![0.0; max_lag_used];
-            let chunk_size = max_lag_used.div_ceil(n_workers);
-            let kernel = config.kernel;
-            std::thread::scope(|scope| -> Result<()> {
-                let mut handles = Vec::with_capacity(n_workers);
-                for (chunk_idx, out_chunk) in weighted_terms.chunks_mut(chunk_size).enumerate() {
-                    let start_lag = chunk_idx * chunk_size + 1;
-                    handles.push(scope.spawn(move || {
-                        for (offset, slot) in out_chunk.iter_mut().enumerate() {
-                            let h = start_lag + offset;
-                            let w = kernel_weight(kernel, (h as f64) / denom);
-                            if w != 0.0 {
-                                *slot = 2.0 * w * neumaier_lag_cov_unchecked(returns, h);
-                            }
-                        }
-                    }));
+    let (weighted_sum, comp) = if max_lag_used == 0 {
+        (0.0, 0.0)
+    } else if resolved_threads > 1 && max_lag_used >= 4 && n.saturating_mul(max_lag_used) >= 200_000
+    {
+        // Partition the returns array across workers so each core keeps its slice L2-resident
+        // and computes all 1..=max_lag_used autocovariances via 4-lag cache-blocked tiles.
+        let n_workers = resolved_threads.min((n / 4_096).max(1)).max(1);
+        let chunk_len = n.div_ceil(n_workers);
+        let parts: Vec<Vec<f64>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for w in 0..n_workers {
+                let start = w * chunk_len;
+                if start >= n {
+                    break;
                 }
-                for h in handles {
-                    if h.join().is_err() {
-                        return Err(MicrostructError::NumericalInstability {
-                            context: "volatility::estimate_realized_kernel",
-                            detail: "worker thread terminated unexpectedly".to_string(),
-                        });
-                    }
-                }
-                Ok(())
-            })?;
-            let total = sum_unrolled4_compensated(&weighted_terms);
-            (total, 0.0)
-        } else {
-            let mut w_sum = 0.0;
-            let mut w_comp = 0.0;
-            for h in 1..=max_lag_used {
-                let w = kernel_weight(config.kernel, (h as f64) / denom);
-                if w == 0.0 {
-                    continue;
-                }
-                let gamma_h = neumaier_lag_cov_unchecked(returns, h);
-                let term = 2.0 * w * gamma_h;
-                let t = w_sum + term;
-                if w_sum.abs() >= term.abs() {
-                    w_comp += (w_sum - t) + term;
-                } else {
-                    w_comp += (term - t) + w_sum;
-                }
-                w_sum = t;
+                let end = (start + chunk_len).min(n);
+                handles.push(scope.spawn(move || {
+                    let mut local = vec![0.0; max_lag_used];
+                    compute_lag_covs_range(returns, max_lag_used, start, end, &mut local);
+                    local
+                }));
             }
-            (w_sum, w_comp)
-        };
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        if parts.is_empty() {
+            return Err(MicrostructError::NumericalInstability {
+                context: "volatility::estimate_realized_kernel",
+                detail: "worker thread terminated unexpectedly".to_string(),
+            });
+        }
+        let mut w_sum = 0.0;
+        let mut w_comp = 0.0;
+        for h in 1..=max_lag_used {
+            let w = kernel_weight(config.kernel, (h as f64) / denom);
+            if w == 0.0 {
+                continue;
+            }
+            let mut g_sum = 0.0;
+            let mut g_comp = 0.0;
+            for p in &parts {
+                let x = p[h - 1];
+                let t = g_sum + x;
+                if g_sum.abs() >= x.abs() {
+                    g_comp += (g_sum - t) + x;
+                } else {
+                    g_comp += (x - t) + g_sum;
+                }
+                g_sum = t;
+            }
+            let term = 2.0 * w * (g_sum + g_comp);
+            let t = w_sum + term;
+            if w_sum.abs() >= term.abs() {
+                w_comp += (w_sum - t) + term;
+            } else {
+                w_comp += (term - t) + w_sum;
+            }
+            w_sum = t;
+        }
+        (w_sum, w_comp)
+    } else {
+        let mut lag_covs = vec![0.0; max_lag_used];
+        compute_lag_covs_range(returns, max_lag_used, 0, n, &mut lag_covs);
+        let mut w_sum = 0.0;
+        let mut w_comp = 0.0;
+        for (idx, &gamma_h) in lag_covs.iter().enumerate() {
+            let h = idx + 1;
+            let w = kernel_weight(config.kernel, (h as f64) / denom);
+            if w == 0.0 {
+                continue;
+            }
+            let term = 2.0 * w * gamma_h;
+            let t = w_sum + term;
+            if w_sum.abs() >= term.abs() {
+                w_comp += (w_sum - t) + term;
+            } else {
+                w_comp += (term - t) + w_sum;
+            }
+            w_sum = t;
+        }
+        (w_sum, w_comp)
+    };
 
     let mut rk = rv + (weighted_sum + comp);
     if matches!(config.kernel, KernelType::Parzen | KernelType::Bartlett)
@@ -509,69 +651,246 @@ pub fn estimate_realized_kernel_from_log_prices_with_threads(
     estimate_rk_core(&returns, effective_prices, config, num_threads)
 }
 
-/// Computes `sum_{j=2}^{n-1} a[j] * a[j-1] * a[j-2]` with 4x-unrolled 256-element blocks
-/// folded into an outer Neumaier compensated accumulator.
-#[inline]
-fn tri_power_sum_unrolled4_compensated(a: &[f64]) -> f64 {
-    const BLOCK: usize = 256;
-    let n = a.len();
-    if n < 3 {
-        return 0.0;
+/// Estimates the Realized Kernel from precomputed log-prices and log-returns (`returns.len() + 1 == log_prices.len()`)
+/// when `jitter_endpoints < 2`, avoiding a redundant return-differencing pass and allocation.
+pub fn estimate_realized_kernel_with_precomputed_returns(
+    log_prices: &[f64],
+    returns: &[f64],
+    config: &RealizedKernelConfig,
+    num_threads: usize,
+) -> Result<RealizedKernelResult> {
+    if config.jitter_endpoints >= 2 {
+        return estimate_realized_kernel_from_log_prices_with_threads(
+            log_prices,
+            config,
+            num_threads,
+        );
     }
-    let m = n - 2;
-    let mut sum = 0.0;
-    let mut comp = 0.0;
-    let mut start = 0usize;
-    while start < m {
-        let end = (start + BLOCK).min(m);
-        let mut s0 = 0.0;
-        let mut s1 = 0.0;
-        let mut s2 = 0.0;
-        let mut s3 = 0.0;
-        let mut i = start;
-        while i + 4 <= end {
-            s0 += a[i] * a[i + 1] * a[i + 2];
-            s1 += a[i + 1] * a[i + 2] * a[i + 3];
-            s2 += a[i + 2] * a[i + 3] * a[i + 4];
-            s3 += a[i + 3] * a[i + 4] * a[i + 5];
-            i += 4;
-        }
-        let mut bsum = (s0 + s1) + (s2 + s3);
-        while i < end {
-            bsum += a[i] * a[i + 1] * a[i + 2];
-            i += 1;
-        }
-        let t = sum + bsum;
-        if sum.abs() >= bsum.abs() {
-            comp += (sum - t) + bsum;
-        } else {
-            comp += (bsum - t) + sum;
-        }
-        sum = t;
-        start = end;
+    if log_prices.len() < 2 || returns.len() + 1 != log_prices.len() {
+        return Err(MicrostructError::DimensionMismatch {
+            expected: format!("returns.len() == {}", log_prices.len().saturating_sub(1)),
+            actual: format!("returns.len() == {}", returns.len()),
+            context: "volatility::estimate_realized_kernel_with_precomputed_returns",
+        });
     }
-    sum + comp
+    validate_returns(
+        returns,
+        1,
+        "volatility::estimate_realized_kernel_with_precomputed_returns",
+    )?;
+    estimate_rk_core(returns, log_prices, config, num_threads)
 }
 
-/// Estimates Realized Bipower Variation, Tri-Power Quarticity, and BNS / Huang-Tauchen jump tests.
+/// Estimates Realized Bipower Variation, Tri-Power Quarticity, and BNS / Huang-Tauchen jump tests
+/// in a single zero-allocation fused cache-blocked pass over `returns`.
 pub fn estimate_bipower_variation(
     returns: &[f64],
     config: &BipowerConfig,
+) -> Result<BipowerResult> {
+    estimate_bipower_variation_with_threads(returns, config, 1)
+}
+
+/// Estimates Realized Bipower Variation, Tri-Power Quarticity, and BNS / Huang-Tauchen jump tests
+/// in a single zero-allocation fused pass, parallelizing across `num_threads` (`0` = available
+/// parallelism) via `std::thread::scope` on large intraday series (`n >= 32,768`).
+pub fn estimate_bipower_variation_with_threads(
+    returns: &[f64],
+    config: &BipowerConfig,
+    num_threads: usize,
 ) -> Result<BipowerResult> {
     validate_returns(returns, 3, "volatility::estimate_bipower_variation")?;
     let n = returns.len();
     let nf = n as f64;
 
-    let rv = neumaier_lag_cov_unchecked(returns, 0);
-    let mut abs_r = Vec::with_capacity(n);
-    let mut abs_r_4_3 = Vec::with_capacity(n);
-    for &r in returns {
-        let a = r.abs();
-        abs_r.push(a);
-        abs_r_4_3.push(a * a.cbrt());
+    let resolved = if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+    } else {
+        num_threads
+    }
+    .max(1);
+
+    let accumulate_range = |start: usize, end: usize| -> (f64, f64, f64, f64) {
+        const BLOCK: usize = 256;
+        let mut rv_sum = 0.0;
+        let mut rv_comp = 0.0;
+        let mut bv_sum = 0.0;
+        let mut bv_comp = 0.0;
+        let mut stag_sum = 0.0;
+        let mut stag_comp = 0.0;
+        let mut tpq_sum = 0.0;
+        let mut tpq_comp = 0.0;
+
+        let mut prev1_a = returns[start - 1].abs();
+        let mut prev2_a = returns[start - 2].abs();
+        let mut prev1_p = prev1_a * prev1_a.cbrt();
+        let mut prev2_p = prev2_a * prev2_a.cbrt();
+
+        let mut pos = start;
+        while pos < end {
+            let b_end = (pos + BLOCK).min(end);
+            let mut b_rv = 0.0;
+            let mut b_bv = 0.0;
+            let mut b_stag = 0.0;
+            let mut b_tpq = 0.0;
+            let slice = &returns[pos..b_end];
+            let chunks = slice.chunks_exact(4);
+            let rem = chunks.remainder();
+            for c in chunks {
+                let a0 = c[0].abs();
+                let a1 = c[1].abs();
+                let a2 = c[2].abs();
+                let a3 = c[3].abs();
+                let p0 = a0 * a0.cbrt();
+                let p1 = a1 * a1.cbrt();
+                let p2 = a2 * a2.cbrt();
+                let p3 = a3 * a3.cbrt();
+
+                b_rv += (a0 * a0 + a1 * a1) + (a2 * a2 + a3 * a3);
+                b_bv += (a0 * prev1_a + a1 * a0) + (a2 * a1 + a3 * a2);
+                if config.include_staggered {
+                    b_stag += (a0 * prev2_a + a1 * prev1_a) + (a2 * a0 + a3 * a1);
+                }
+                b_tpq +=
+                    (p0 * prev1_p * prev2_p + p1 * p0 * prev1_p) + (p2 * p1 * p0 + p3 * p2 * p1);
+
+                prev2_a = a2;
+                prev1_a = a3;
+                prev2_p = p2;
+                prev1_p = p3;
+            }
+            for &r in rem {
+                let a = r.abs();
+                let p = a * a.cbrt();
+                b_rv += a * a;
+                b_bv += a * prev1_a;
+                if config.include_staggered {
+                    b_stag += a * prev2_a;
+                }
+                b_tpq += p * prev1_p * prev2_p;
+                prev2_a = prev1_a;
+                prev1_a = a;
+                prev2_p = prev1_p;
+                prev1_p = p;
+            }
+
+            let t_rv = rv_sum + b_rv;
+            if rv_sum.abs() >= b_rv.abs() {
+                rv_comp += (rv_sum - t_rv) + b_rv;
+            } else {
+                rv_comp += (b_rv - t_rv) + rv_sum;
+            }
+            rv_sum = t_rv;
+
+            let t_bv = bv_sum + b_bv;
+            if bv_sum.abs() >= b_bv.abs() {
+                bv_comp += (bv_sum - t_bv) + b_bv;
+            } else {
+                bv_comp += (b_bv - t_bv) + bv_sum;
+            }
+            bv_sum = t_bv;
+
+            if config.include_staggered {
+                let t_st = stag_sum + b_stag;
+                if stag_sum.abs() >= b_stag.abs() {
+                    stag_comp += (stag_sum - t_st) + b_stag;
+                } else {
+                    stag_comp += (b_stag - t_st) + stag_sum;
+                }
+                stag_sum = t_st;
+            }
+
+            let t_tpq = tpq_sum + b_tpq;
+            if tpq_sum.abs() >= b_tpq.abs() {
+                tpq_comp += (tpq_sum - t_tpq) + b_tpq;
+            } else {
+                tpq_comp += (b_tpq - t_tpq) + tpq_sum;
+            }
+            tpq_sum = t_tpq;
+
+            pos = b_end;
+        }
+        (
+            rv_sum + rv_comp,
+            bv_sum + bv_comp,
+            stag_sum + stag_comp,
+            tpq_sum + tpq_comp,
+        )
+    };
+
+    let a0 = returns[0].abs();
+    let a1 = returns[1].abs();
+    let mut rv_sum = a0 * a0 + a1 * a1;
+    let mut rv_comp = 0.0;
+    let mut bv_sum = a1 * a0;
+    let mut bv_comp = 0.0;
+    let mut stag_sum = 0.0;
+    let mut stag_comp = 0.0;
+    let mut tpq_sum = 0.0;
+    let mut tpq_comp = 0.0;
+
+    if resolved == 1 || n < 32_768 {
+        let (rv_p, bv_p, st_p, tp_p) = accumulate_range(2, n);
+        rv_sum += rv_p;
+        bv_sum += bv_p;
+        stag_sum += st_p;
+        tpq_sum += tp_p;
+    } else {
+        let total = n - 2;
+        let n_workers = resolved.min((total / 8_192).max(1)).max(1);
+        let chunk_len = total.div_ceil(n_workers);
+        let parts: Vec<(f64, f64, f64, f64)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for w in 0..n_workers {
+                let start = 2 + w * chunk_len;
+                if start >= n {
+                    break;
+                }
+                let end = (start + chunk_len).min(n);
+                handles.push(scope.spawn(move || accumulate_range(start, end)));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for (rv_p, bv_p, st_p, tp_p) in parts {
+            let t_rv = rv_sum + rv_p;
+            if rv_sum.abs() >= rv_p.abs() {
+                rv_comp += (rv_sum - t_rv) + rv_p;
+            } else {
+                rv_comp += (rv_p - t_rv) + rv_sum;
+            }
+            rv_sum = t_rv;
+
+            let t_bv = bv_sum + bv_p;
+            if bv_sum.abs() >= bv_p.abs() {
+                bv_comp += (bv_sum - t_bv) + bv_p;
+            } else {
+                bv_comp += (bv_p - t_bv) + bv_sum;
+            }
+            bv_sum = t_bv;
+
+            if config.include_staggered {
+                let t_st = stag_sum + st_p;
+                if stag_sum.abs() >= st_p.abs() {
+                    stag_comp += (stag_sum - t_st) + st_p;
+                } else {
+                    stag_comp += (st_p - t_st) + stag_sum;
+                }
+                stag_sum = t_st;
+            }
+
+            let t_tp = tpq_sum + tp_p;
+            if tpq_sum.abs() >= tp_p.abs() {
+                tpq_comp += (tpq_sum - t_tp) + tp_p;
+            } else {
+                tpq_comp += (tp_p - t_tp) + tpq_sum;
+            }
+            tpq_sum = t_tp;
+        }
     }
 
-    let bv_raw = dot_unrolled4_compensated(&abs_r[1..], &abs_r[..n - 1]);
+    let rv = rv_sum + rv_comp;
+    let bv_raw = bv_sum + bv_comp;
     let c_bv = if config.finite_sample_adj {
         nf / ((n - 1) as f64)
     } else {
@@ -580,7 +899,7 @@ pub fn estimate_bipower_variation(
     let bv = FRAC_PI_2 * c_bv * bv_raw;
 
     let staggered_bipower_variation = if config.include_staggered {
-        let stag_raw = dot_unrolled4_compensated(&abs_r[2..], &abs_r[..n - 2]);
+        let stag_raw = stag_sum + stag_comp;
         let c_stag = if config.finite_sample_adj {
             nf / ((n - 2) as f64)
         } else {
@@ -591,7 +910,7 @@ pub fn estimate_bipower_variation(
         None
     };
 
-    let tpq_raw = tri_power_sum_unrolled4_compensated(&abs_r_4_3);
+    let tpq_raw = tpq_sum + tpq_comp;
     let mu_4_3 = 2.0_f64.powf(2.0 / 3.0) * ln_gamma(7.0 / 6.0)?.exp() / PI.sqrt();
     let c_tpq = if config.finite_sample_adj {
         nf / ((n - 2) as f64)

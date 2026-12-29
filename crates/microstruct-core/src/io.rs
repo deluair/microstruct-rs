@@ -1,5 +1,6 @@
 //! Zero-dependency CSV readers and JSON formatting utilities for microstructure datasets.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -702,6 +703,804 @@ pub struct FlexibleDataset {
     pub multi_venue: Option<MultiVenuePrices>,
     /// Fallback single price/close series when only a `close`/`price`/`value` column exists.
     pub single_close: Vec<f64>,
+}
+
+/// Zero-copy-friendly flat Structure-of-Arrays OHLCV storage (no per-row heap `String`s).
+#[derive(Debug, Clone, Default)]
+pub struct OhlcvSoa {
+    /// Opening prices.
+    pub opens: Vec<f64>,
+    /// High prices.
+    pub highs: Vec<f64>,
+    /// Low prices.
+    pub lows: Vec<f64>,
+    /// Closing prices.
+    pub closes: Vec<f64>,
+    /// Volumes (0.0 when absent).
+    pub volumes: Vec<f64>,
+    /// Optional exact buyer-initiated volume (populated only when present on every row).
+    pub taker_buy: Option<Vec<f64>>,
+    /// True if any row had positive volume.
+    pub has_positive_volume: bool,
+}
+
+/// Flat Structure-of-Arrays dataset returned by [`read_flexible_csv_soa`], eliminating
+/// per-row heap `String` allocations and enabling parallel byte-chunk CSV parsing.
+#[derive(Debug, Clone)]
+pub struct FlexibleSoaDataset {
+    /// Total non-empty data rows read.
+    pub n_rows: usize,
+    /// Distinct asset labels in order of appearance (empty if no asset column).
+    pub assets: Vec<String>,
+    /// True if a `volume` column was present.
+    pub has_volume: bool,
+    /// True if a `taker_buy_volume` column was present and populated.
+    pub has_taker_buy_volume: bool,
+    /// Single-asset OHLCV SoA arrays (populated when OHLC exists and `assets.len() <= 1`).
+    pub single_ohlcv: OhlcvSoa,
+    /// Multi-asset panel OHLCV SoA arrays grouped contiguously by asset.
+    pub panel_ohlcv: OhlcvSoa,
+    /// Per-asset `[start..end]` slice ranges into `panel_ohlcv`.
+    pub panel_ohlcv_ranges: Vec<AssetSliceRange>,
+    /// Single-asset PIN buy/sell counts.
+    pub single_buy_sell: Vec<BuySellDay>,
+    /// Flat contiguous buy/sell observations grouped by asset.
+    pub panel_buy_sell_flat: Vec<BuySellDay>,
+    /// Per-asset `[start..end]` slices into `panel_buy_sell_flat`.
+    pub panel_buy_sell_ranges: Vec<AssetSliceRange>,
+    /// Synchronous multi-venue prices (when `>= 2` venue columns exist).
+    pub multi_venue: Option<MultiVenuePrices>,
+    /// Fallback single price/close series.
+    pub single_close: Vec<f64>,
+}
+
+#[inline]
+fn is_missing_bytes(raw: &[u8]) -> bool {
+    raw.is_empty()
+        || raw == b"."
+        || raw.eq_ignore_ascii_case(b"na")
+        || raw.eq_ignore_ascii_case(b"nan")
+}
+
+#[inline]
+fn split_unquoted_byte_ranges(line: &[u8], out: &mut Vec<(usize, usize)>) -> bool {
+    out.clear();
+    let mut len = line.len();
+    while len > 0 && (line[len - 1] == b'\n' || line[len - 1] == b'\r') {
+        len -= 1;
+    }
+    let mut seg_start = 0usize;
+    let mut idx = 0usize;
+    while idx <= len {
+        if idx == len {
+            let mut s = seg_start;
+            let mut e = idx;
+            while s < e && line[s].is_ascii_whitespace() {
+                s += 1;
+            }
+            while e > s && line[e - 1].is_ascii_whitespace() {
+                e -= 1;
+            }
+            out.push((s, e));
+            break;
+        }
+        let b = line[idx];
+        if b == b'"' {
+            return false;
+        }
+        if b == b',' {
+            let mut s = seg_start;
+            let mut e = idx;
+            while s < e && line[s].is_ascii_whitespace() {
+                s += 1;
+            }
+            while e > s && line[e - 1].is_ascii_whitespace() {
+                e -= 1;
+            }
+            out.push((s, e));
+            seg_start = idx + 1;
+        }
+        idx += 1;
+    }
+    true
+}
+
+#[inline]
+fn parse_f64_bytes(raw: &[u8], name: &str, line_no: usize) -> Result<f64> {
+    let s = std::str::from_utf8(raw).map_err(|_| MicrostructError::ParseError {
+        line: line_no,
+        detail: format!("invalid UTF-8 in column '{name}'"),
+    })?;
+    parse_f64_str(s, name, line_no)
+}
+
+#[derive(Default)]
+struct SoaChunk<'a> {
+    n_rows: usize,
+    asset_bytes: Vec<Cow<'a, [u8]>>,
+    ohlcv_asset_idx: Vec<usize>,
+    opens: Vec<f64>,
+    highs: Vec<f64>,
+    lows: Vec<f64>,
+    closes: Vec<f64>,
+    volumes: Vec<f64>,
+    taker_buys: Vec<f64>,
+    any_taker_buy: bool,
+    missing_taker_buy: bool,
+    has_pos_volume: bool,
+    bs_asset_idx: Vec<usize>,
+    buy_sell: Vec<BuySellDay>,
+    mv_data: Vec<f64>,
+    mv_row_count: usize,
+    mv_first_asset: Option<Cow<'a, [u8]>>,
+    single_close: Vec<f64>,
+}
+
+/// Auto-detects and loads any supported microstructure CSV directly into flat SoA arrays
+/// using `std::fs::read` and parallel byte-chunk parsing via `std::thread::scope`.
+pub fn read_flexible_csv_soa(path: &Path, num_threads: usize) -> Result<FlexibleSoaDataset> {
+    let raw_bytes = fs::read(path)?;
+    let bytes = raw_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(&raw_bytes);
+
+    // Locate first non-empty header line.
+    let mut pos = 0usize;
+    let mut header_end = 0usize;
+    let mut header_line_no = 0usize;
+    let mut found_header = false;
+    while pos < bytes.len() {
+        let rel_nl = bytes[pos..].iter().position(|&b| b == b'\n');
+        let end = match rel_nl {
+            Some(off) => pos + off + 1,
+            None => bytes.len(),
+        };
+        header_line_no += 1;
+        let line = &bytes[pos..end];
+        if line.iter().any(|b| !b.is_ascii_whitespace()) {
+            header_end = end;
+            found_header = true;
+            break;
+        }
+        pos = end;
+    }
+    if !found_header {
+        return Err(MicrostructError::ParseError {
+            line: 0,
+            detail: "empty CSV input".to_string(),
+        });
+    }
+
+    let header_str =
+        std::str::from_utf8(&bytes[pos..header_end]).map_err(|_| MicrostructError::ParseError {
+            line: header_line_no,
+            detail: "non-UTF-8 CSV header".to_string(),
+        })?;
+    let raw_headers = parse_csv_line(
+        header_str.trim_end_matches(&['\r', '\n'][..]),
+        header_line_no,
+    )?;
+    let headers: Vec<String> = raw_headers
+        .iter()
+        .map(|h| h.trim_start_matches('\u{feff}').trim().to_string())
+        .collect();
+
+    let asset_col = find_col(
+        &headers,
+        &[
+            "asset",
+            "symbol",
+            "ticker",
+            "permno",
+            "id",
+            "security",
+            "index_name",
+            "firm",
+        ],
+    );
+    let open_col = find_col(&headers, &["open", "o"]);
+    let high_col = find_col(&headers, &["high", "h"]);
+    let low_col = find_col(&headers, &["low", "l"]);
+    let close_col = find_col(
+        &headers,
+        &[
+            "close",
+            "c",
+            "price",
+            "adj_close",
+            "value",
+            "sp500_price_nominal",
+        ],
+    );
+    let vol_col = find_col(&headers, &["volume", "vol", "v"]);
+    let taker_col = find_col(
+        &headers,
+        &[
+            "taker_buy_volume",
+            "taker_buy_base_asset_volume",
+            "taker_buy_base",
+            "buy_volume",
+        ],
+    );
+    let buys_col = find_col(&headers, &["buys", "b", "buy", "buy_count", "n_buys"]);
+    let sells_col = find_col(&headers, &["sells", "s", "sell", "sell_count", "n_sells"]);
+
+    let has_ohlc = high_col.is_some() && low_col.is_some() && close_col.is_some();
+    let has_bs = buys_col.is_some() && sells_col.is_some();
+
+    let mut explicit_venue_cols: Vec<(usize, String)> = Vec::new();
+    for (idx, h) in headers.iter().enumerate() {
+        let low = h.to_ascii_lowercase();
+        if low.starts_with("venue")
+            || low.starts_with("mkt_")
+            || low.starts_with("market_")
+            || low.starts_with("log_price_")
+        {
+            explicit_venue_cols.push((idx, h.clone()));
+        }
+    }
+    let venue_cols: Vec<(usize, String)> = if explicit_venue_cols.len() >= 2 {
+        explicit_venue_cols
+    } else if !has_ohlc && !has_bs && asset_col.is_none() && headers.len() >= 3 {
+        headers[1..]
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (i + 1, h.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !has_ohlc && !has_bs && venue_cols.len() < 2 && close_col.is_none() {
+        return Err(MicrostructError::ParseError {
+            line: 1,
+            detail: format!(
+                "unrecognized CSV schema: headers {:?} lack OHLC, buys/sells, close/price, or >=2 venue columns",
+                headers
+            ),
+        });
+    }
+
+    let body = &bytes[header_end..];
+    let resolved = if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+    } else {
+        num_threads
+    }
+    .max(1);
+
+    let n_chunks =
+        if resolved == 1 || body.len() < 262_144 || (asset_col.is_some() && !has_ohlc && !has_bs) {
+            1
+        } else {
+            resolved.min((body.len() / 131_072).max(1)).max(1)
+        };
+
+    let mut chunk_bounds = Vec::with_capacity(n_chunks);
+    let mut start = 0usize;
+    let target = body.len().div_ceil(n_chunks);
+    for c in 0..n_chunks {
+        if start >= body.len() {
+            break;
+        }
+        let end = if c + 1 == n_chunks || start + target >= body.len() {
+            body.len()
+        } else {
+            let approx = start + target;
+            match body[approx..].iter().position(|&b| b == b'\n') {
+                Some(off) => approx + off + 1,
+                None => body.len(),
+            }
+        };
+        chunk_bounds.push((start, end));
+        start = end;
+    }
+
+    let venue_ref = &venue_cols;
+    let parse_chunk = |(c_start, c_end): (usize, usize)| -> Result<SoaChunk<'_>> {
+        let slice = &body[c_start..c_end];
+        let est_rows = slice.len() / 80 + 16;
+        let mut ch = SoaChunk::default();
+        if has_ohlc {
+            ch.opens.reserve(est_rows);
+            ch.highs.reserve(est_rows);
+            ch.lows.reserve(est_rows);
+            ch.closes.reserve(est_rows);
+            ch.volumes.reserve(est_rows);
+            if taker_col.is_some() {
+                ch.taker_buys.reserve(est_rows);
+            }
+            if asset_col.is_some() {
+                ch.ohlcv_asset_idx.reserve(est_rows);
+            }
+        }
+        if has_bs {
+            ch.buy_sell.reserve(est_rows);
+            if asset_col.is_some() {
+                ch.bs_asset_idx.reserve(est_rows);
+            }
+        }
+
+        let mut asset_map: HashMap<Cow<'_, [u8]>, usize> = HashMap::new();
+        let mut last_sym_idx: Option<usize> = None;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(headers.len() + 2);
+        let mut row_vals: Vec<f64> = Vec::with_capacity(venue_ref.len());
+        let mut line_no = header_line_no;
+        let mut p = 0usize;
+
+        while p < slice.len() {
+            let rel_nl = slice[p..].iter().position(|&b| b == b'\n');
+            let e = match rel_nl {
+                Some(off) => p + off + 1,
+                None => slice.len(),
+            };
+            let line = &slice[p..e];
+            p = e;
+            line_no += 1;
+
+            let quoted_opt: Option<Vec<String>> = if split_unquoted_byte_ranges(line, &mut ranges) {
+                if ranges.len() == 1 && ranges[0].0 == ranges[0].1 {
+                    continue;
+                }
+                None
+            } else {
+                if !line.iter().any(|b| !b.is_ascii_whitespace()) {
+                    continue;
+                }
+                let s = std::str::from_utf8(line).map_err(|_| MicrostructError::ParseError {
+                    line: line_no,
+                    detail: "non-UTF-8 CSV row".to_string(),
+                })?;
+                Some(parse_csv_line(
+                    s.trim_end_matches(&['\r', '\n'][..]),
+                    line_no,
+                )?)
+            };
+
+            let get_bytes = |col: usize| -> Option<&[u8]> {
+                match &quoted_opt {
+                    None => ranges.get(col).map(|&(s, e)| &line[s..e]),
+                    Some(qf) => qf.get(col).map(|s| s.as_bytes()),
+                }
+            };
+
+            let curr_asset_idx = if let Some(ac) = asset_col {
+                let sym = get_bytes(ac).ok_or_else(|| MicrostructError::ParseError {
+                    line: line_no,
+                    detail: format!("missing asset column at index {ac}"),
+                })?;
+                let make_cow = || -> Cow<'_, [u8]> {
+                    match &quoted_opt {
+                        None => match ranges.get(ac) {
+                            Some(&(s, e)) => Cow::Borrowed(&line[s..e]),
+                            None => Cow::Owned(sym.to_vec()),
+                        },
+                        Some(_) => Cow::Owned(sym.to_vec()),
+                    }
+                };
+                if let Some(prev_idx) = last_sym_idx {
+                    if ch.asset_bytes[prev_idx].as_ref() == sym {
+                        Some(prev_idx)
+                    } else if let Some(&existing) = asset_map.get(sym) {
+                        last_sym_idx = Some(existing);
+                        Some(existing)
+                    } else {
+                        let new_idx = ch.asset_bytes.len();
+                        let cow = make_cow();
+                        ch.asset_bytes.push(cow.clone());
+                        asset_map.insert(cow, new_idx);
+                        last_sym_idx = Some(new_idx);
+                        Some(new_idx)
+                    }
+                } else {
+                    let new_idx = ch.asset_bytes.len();
+                    let cow = make_cow();
+                    ch.asset_bytes.push(cow.clone());
+                    asset_map.insert(cow, new_idx);
+                    last_sym_idx = Some(new_idx);
+                    Some(new_idx)
+                }
+            } else {
+                None
+            };
+
+            if has_ohlc {
+                let hc = high_col.unwrap_or(0);
+                let lc = low_col.unwrap_or(0);
+                let cc = close_col.unwrap_or(0);
+                let h_raw = get_bytes(hc).unwrap_or(b"");
+                let l_raw = get_bytes(lc).unwrap_or(b"");
+                let c_raw = get_bytes(cc).unwrap_or(b"");
+                if !is_missing_bytes(h_raw) && !is_missing_bytes(l_raw) && !is_missing_bytes(c_raw)
+                {
+                    let high = parse_f64_bytes(h_raw, "high", line_no)?;
+                    let low = parse_f64_bytes(l_raw, "low", line_no)?;
+                    let close = parse_f64_bytes(c_raw, "close", line_no)?;
+                    let open = match open_col.and_then(get_bytes) {
+                        Some(raw) if !is_missing_bytes(raw) => {
+                            parse_f64_bytes(raw, "open", line_no)?
+                        }
+                        _ => close,
+                    };
+                    let volume = match vol_col.and_then(get_bytes) {
+                        Some(raw) if !is_missing_bytes(raw) => {
+                            let v = parse_f64_bytes(raw, "volume", line_no)?;
+                            if v > 0.0 {
+                                ch.has_pos_volume = true;
+                            }
+                            v
+                        }
+                        _ => 0.0,
+                    };
+                    if let Some(tc) = taker_col {
+                        match get_bytes(tc) {
+                            Some(raw) if !is_missing_bytes(raw) => {
+                                ch.any_taker_buy = true;
+                                ch.taker_buys.push(parse_f64_bytes(
+                                    raw,
+                                    "taker_buy_volume",
+                                    line_no,
+                                )?);
+                            }
+                            _ => {
+                                ch.missing_taker_buy = true;
+                                ch.taker_buys.push(f64::NAN);
+                            }
+                        }
+                    }
+                    ch.opens.push(open);
+                    ch.highs.push(high);
+                    ch.lows.push(low);
+                    ch.closes.push(close);
+                    ch.volumes.push(volume);
+                    if let Some(a_idx) = curr_asset_idx {
+                        ch.ohlcv_asset_idx.push(a_idx);
+                    }
+                }
+            } else if let Some(cc) = close_col {
+                if venue_ref.len() < 2 {
+                    if let Some(raw) = get_bytes(cc) {
+                        if !raw.is_empty() {
+                            ch.single_close
+                                .push(parse_f64_bytes(raw, "close", line_no)?);
+                        }
+                    }
+                }
+            }
+
+            if has_bs {
+                let bc = buys_col.unwrap_or(0);
+                let sc = sells_col.unwrap_or(0);
+                if let (Some(rb), Some(rs)) = (get_bytes(bc), get_bytes(sc)) {
+                    if !rb.is_empty() && !rs.is_empty() {
+                        ch.buy_sell.push(BuySellDay {
+                            buys: parse_f64_bytes(rb, "buys", line_no)?,
+                            sells: parse_f64_bytes(rs, "sells", line_no)?,
+                        });
+                        if let Some(a_idx) = curr_asset_idx {
+                            ch.bs_asset_idx.push(a_idx);
+                        }
+                    }
+                }
+            }
+
+            if venue_ref.len() >= 2 {
+                let first_ok = match (asset_col, curr_asset_idx) {
+                    (None, _) => true,
+                    (Some(_), Some(idx)) => {
+                        let sym = ch.asset_bytes[idx].as_ref();
+                        if let Some(ref first) = ch.mv_first_asset {
+                            first.as_ref() == sym
+                        } else {
+                            ch.mv_first_asset = Some(ch.asset_bytes[idx].clone());
+                            true
+                        }
+                    }
+                    _ => false,
+                };
+                if first_ok {
+                    row_vals.clear();
+                    let mut all_present = true;
+                    for (col_idx, vname) in venue_ref {
+                        match get_bytes(*col_idx) {
+                            Some(raw) if !raw.is_empty() => {
+                                row_vals.push(parse_f64_bytes(raw, vname, line_no)?);
+                            }
+                            _ => {
+                                all_present = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_present {
+                        ch.mv_data.extend_from_slice(&row_vals);
+                        ch.mv_row_count += 1;
+                    }
+                }
+            }
+
+            ch.n_rows += 1;
+        }
+        Ok(ch)
+    };
+
+    let chunks: Vec<SoaChunk<'_>> = if chunk_bounds.len() <= 1 {
+        let mut v = Vec::with_capacity(1);
+        if let Some(&b) = chunk_bounds.first() {
+            v.push(parse_chunk(b)?);
+        }
+        v
+    } else {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk_bounds.len());
+            for &b in &chunk_bounds {
+                handles.push(scope.spawn(move || parse_chunk(b)));
+            }
+            let mut out = Vec::with_capacity(chunk_bounds.len());
+            for h in handles {
+                match h.join() {
+                    Ok(res) => out.push(res?),
+                    Err(_) => {
+                        return Err(MicrostructError::NumericalInstability {
+                            context: "io::read_flexible_csv_soa",
+                            detail: "worker thread terminated unexpectedly".to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        })?
+    };
+
+    // Merge global asset dictionary preserving first-seen order across chunks.
+    let mut n_rows = 0usize;
+    let mut asset_order: Vec<String> = Vec::new();
+    let mut global_asset_map: HashMap<&[u8], usize> = HashMap::new();
+    let mut chunk_asset_remap: Vec<Vec<usize>> = Vec::with_capacity(chunks.len());
+    let mut any_taker_buy = false;
+    let mut missing_taker_buy = false;
+    let mut has_pos_volume = false;
+    let mut total_ohlcv = 0usize;
+    let mut total_bs = 0usize;
+    let mut total_close = 0usize;
+
+    for ch in &chunks {
+        n_rows += ch.n_rows;
+        any_taker_buy |= ch.any_taker_buy;
+        missing_taker_buy |= ch.missing_taker_buy;
+        has_pos_volume |= ch.has_pos_volume;
+        total_ohlcv += ch.closes.len();
+        total_bs += ch.buy_sell.len();
+        total_close += ch.single_close.len();
+
+        let mut remap = Vec::with_capacity(ch.asset_bytes.len());
+        for sym_cow in &ch.asset_bytes {
+            let sym_bytes = sym_cow.as_ref();
+            let g_idx = if let Some(&existing) = global_asset_map.get(sym_bytes) {
+                existing
+            } else {
+                let s =
+                    std::str::from_utf8(sym_bytes).map_err(|_| MicrostructError::ParseError {
+                        line: 0,
+                        detail: "non-UTF-8 asset symbol".to_string(),
+                    })?;
+                let idx = asset_order.len();
+                asset_order.push(s.to_string());
+                global_asset_map.insert(sym_bytes, idx);
+                idx
+            };
+            remap.push(g_idx);
+        }
+        chunk_asset_remap.push(remap);
+    }
+
+    if n_rows == 0 {
+        return Err(MicrostructError::InsufficientObservations {
+            required: 1,
+            actual: 0,
+            context: "io::read_flexible_csv_soa",
+        });
+    }
+
+    let n_assets = asset_order.len();
+    let mut single_ohlcv = OhlcvSoa::default();
+    let mut panel_ohlcv = OhlcvSoa::default();
+    let mut panel_ohlcv_ranges = Vec::new();
+
+    if has_ohlc && total_ohlcv > 0 {
+        if n_assets <= 1 {
+            single_ohlcv.opens.reserve(total_ohlcv);
+            single_ohlcv.highs.reserve(total_ohlcv);
+            single_ohlcv.lows.reserve(total_ohlcv);
+            single_ohlcv.closes.reserve(total_ohlcv);
+            single_ohlcv.volumes.reserve(total_ohlcv);
+            single_ohlcv.has_positive_volume = has_pos_volume;
+            let keep_taker = any_taker_buy && !missing_taker_buy;
+            if keep_taker {
+                let mut tb = Vec::with_capacity(total_ohlcv);
+                for ch in &chunks {
+                    tb.extend_from_slice(&ch.taker_buys);
+                }
+                single_ohlcv.taker_buy = Some(tb);
+            }
+            for ch in &chunks {
+                single_ohlcv.opens.extend_from_slice(&ch.opens);
+                single_ohlcv.highs.extend_from_slice(&ch.highs);
+                single_ohlcv.lows.extend_from_slice(&ch.lows);
+                single_ohlcv.closes.extend_from_slice(&ch.closes);
+                single_ohlcv.volumes.extend_from_slice(&ch.volumes);
+            }
+        } else {
+            let mut counts = vec![0usize; n_assets];
+            for (ch, remap) in chunks.iter().zip(chunk_asset_remap.iter()) {
+                for &la in &ch.ohlcv_asset_idx {
+                    counts[remap[la]] += 1;
+                }
+            }
+            let mut offsets = vec![0usize; n_assets + 1];
+            for i in 0..n_assets {
+                offsets[i + 1] = offsets[i] + counts[i];
+            }
+            // Fast linear concatenation path when chunks are already grouped by global asset order.
+            let mut is_sorted_grouped = true;
+            let mut prev_ga = 0usize;
+            for (ch, remap) in chunks.iter().zip(chunk_asset_remap.iter()) {
+                for &la in &ch.ohlcv_asset_idx {
+                    let ga = remap[la];
+                    if ga < prev_ga {
+                        is_sorted_grouped = false;
+                        break;
+                    }
+                    prev_ga = ga;
+                }
+                if !is_sorted_grouped {
+                    break;
+                }
+            }
+            panel_ohlcv.has_positive_volume = has_pos_volume;
+            if is_sorted_grouped {
+                panel_ohlcv.opens.reserve(total_ohlcv);
+                panel_ohlcv.highs.reserve(total_ohlcv);
+                panel_ohlcv.lows.reserve(total_ohlcv);
+                panel_ohlcv.closes.reserve(total_ohlcv);
+                panel_ohlcv.volumes.reserve(total_ohlcv);
+                for ch in &chunks {
+                    panel_ohlcv.opens.extend_from_slice(&ch.opens);
+                    panel_ohlcv.highs.extend_from_slice(&ch.highs);
+                    panel_ohlcv.lows.extend_from_slice(&ch.lows);
+                    panel_ohlcv.closes.extend_from_slice(&ch.closes);
+                    panel_ohlcv.volumes.extend_from_slice(&ch.volumes);
+                }
+            } else {
+                panel_ohlcv.opens = vec![0.0; total_ohlcv];
+                panel_ohlcv.highs = vec![0.0; total_ohlcv];
+                panel_ohlcv.lows = vec![0.0; total_ohlcv];
+                panel_ohlcv.closes = vec![0.0; total_ohlcv];
+                panel_ohlcv.volumes = vec![0.0; total_ohlcv];
+                let mut cursors = offsets[..n_assets].to_vec();
+                for (ch, remap) in chunks.iter().zip(chunk_asset_remap.iter()) {
+                    for i in 0..ch.closes.len() {
+                        let ga = remap[ch.ohlcv_asset_idx[i]];
+                        let p_idx = cursors[ga];
+                        panel_ohlcv.opens[p_idx] = ch.opens[i];
+                        panel_ohlcv.highs[p_idx] = ch.highs[i];
+                        panel_ohlcv.lows[p_idx] = ch.lows[i];
+                        panel_ohlcv.closes[p_idx] = ch.closes[i];
+                        panel_ohlcv.volumes[p_idx] = ch.volumes[i];
+                        cursors[ga] = p_idx + 1;
+                    }
+                }
+            }
+            for (i, sym) in asset_order.iter().enumerate() {
+                if offsets[i + 1] > offsets[i] {
+                    panel_ohlcv_ranges.push(AssetSliceRange {
+                        asset: sym.clone(),
+                        start: offsets[i],
+                        end: offsets[i + 1],
+                    });
+                }
+            }
+        }
+    }
+
+    let mut single_buy_sell = Vec::new();
+    let mut panel_buy_sell_flat = Vec::new();
+    let mut panel_buy_sell_ranges = Vec::new();
+    if has_bs && total_bs > 0 {
+        if n_assets <= 1 {
+            single_buy_sell.reserve(total_bs);
+            for ch in &chunks {
+                single_buy_sell.extend_from_slice(&ch.buy_sell);
+            }
+        } else {
+            let mut counts = vec![0usize; n_assets];
+            for (ch, remap) in chunks.iter().zip(chunk_asset_remap.iter()) {
+                for &la in &ch.bs_asset_idx {
+                    counts[remap[la]] += 1;
+                }
+            }
+            let mut offsets = vec![0usize; n_assets + 1];
+            for i in 0..n_assets {
+                offsets[i + 1] = offsets[i] + counts[i];
+            }
+            panel_buy_sell_flat = vec![
+                BuySellDay {
+                    buys: 0.0,
+                    sells: 0.0
+                };
+                total_bs
+            ];
+            let mut cursors = offsets[..n_assets].to_vec();
+            for (ch, remap) in chunks.iter().zip(chunk_asset_remap.iter()) {
+                for i in 0..ch.buy_sell.len() {
+                    let ga = remap[ch.bs_asset_idx[i]];
+                    let p_idx = cursors[ga];
+                    panel_buy_sell_flat[p_idx] = ch.buy_sell[i];
+                    cursors[ga] = p_idx + 1;
+                }
+            }
+            for (i, sym) in asset_order.iter().enumerate() {
+                if offsets[i + 1] > offsets[i] {
+                    panel_buy_sell_ranges.push(AssetSliceRange {
+                        asset: sym.clone(),
+                        start: offsets[i],
+                        end: offsets[i + 1],
+                    });
+                }
+            }
+        }
+    }
+
+    let multi_venue = if venue_cols.len() >= 2 {
+        let mut mv_rows = 0usize;
+        let mut mv_data = Vec::new();
+        for ch in &chunks {
+            if asset_col.is_some() {
+                if let Some(ref sym0) = ch.mv_first_asset {
+                    if global_asset_map.get(sym0.as_ref()) != Some(&0) {
+                        continue;
+                    }
+                }
+            }
+            mv_rows += ch.mv_row_count;
+            mv_data.extend_from_slice(&ch.mv_data);
+        }
+        if mv_rows > 0 {
+            let vnames: Vec<String> = venue_cols.into_iter().map(|(_, n)| n).collect();
+            let prices = Matrix::from_row_major(mv_rows, vnames.len(), mv_data)?;
+            Some(MultiVenuePrices {
+                venue_names: vnames,
+                timestamps: Vec::new(),
+                prices,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut single_close = Vec::with_capacity(total_close);
+    for ch in &chunks {
+        single_close.extend_from_slice(&ch.single_close);
+    }
+
+    Ok(FlexibleSoaDataset {
+        n_rows,
+        assets: asset_order,
+        has_volume: vol_col.is_some(),
+        has_taker_buy_volume: any_taker_buy,
+        single_ohlcv,
+        panel_ohlcv,
+        panel_ohlcv_ranges,
+        single_buy_sell,
+        panel_buy_sell_flat,
+        panel_buy_sell_ranges,
+        multi_venue,
+        single_close,
+    })
 }
 
 /// Auto-detects and loads any supported microstructure CSV schema in one streaming pass.

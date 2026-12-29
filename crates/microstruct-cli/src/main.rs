@@ -8,20 +8,23 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use microstruct_core::discovery::{
-    estimate_price_discovery_with_threads, DofCorrection, LagSelection, PriceDiscoveryConfig,
-    PriceDiscoveryResult,
+    estimate_price_discovery_compact_with_threads, estimate_price_discovery_with_threads,
+    DofCorrection, LagSelection, PriceDiscoveryConfig, PriceDiscoveryResult,
 };
 use microstruct_core::error::{MicrostructError, Result};
 use microstruct_core::io::{
     format_json_f64, format_json_f64_array, read_buy_sell_csv, read_daily_panel_csv,
-    read_flexible_csv, read_multi_venue_csv, read_ohlcv_csv, write_json_file, BuySellDay,
-    FlexibleDataset, JsonObject, OhlcvBar,
+    read_flexible_csv, read_flexible_csv_soa, read_multi_venue_csv, read_ohlcv_csv,
+    write_json_file, BuySellDay, FlexibleDataset, FlexibleSoaDataset, JsonObject, OhlcvBar,
+    OhlcvSoa,
 };
 use microstruct_core::linalg::Matrix;
 use microstruct_core::liquidity::{
-    estimate_abdi_ranaldo, estimate_amihud, estimate_asset_liquidity, estimate_corwin_schultz,
-    estimate_panel_liquidity, estimate_roll, AmihudConfig, AssetLiquiditySummary,
-    CorwinSchultzConfig, OvernightAdjustment, PanelLiquidityConfig, RollConfig, RollCovMode,
+    estimate_abdi_ranaldo, estimate_amihud, estimate_asset_liquidity,
+    estimate_asset_liquidity_scalars_with_threads, estimate_corwin_schultz,
+    estimate_panel_liquidity, estimate_panel_liquidity_soa, estimate_roll, AmihudConfig,
+    AssetLiquidityScalars, AssetLiquiditySummary, CorwinSchultzConfig, OvernightAdjustment,
+    PanelLiquidityConfig, RollConfig, RollCovMode,
 };
 use microstruct_core::pin::{
     estimate_pin, estimate_pin_panel, PinConfig, PinModelVariant, PinParams, PinResult,
@@ -29,13 +32,14 @@ use microstruct_core::pin::{
 use microstruct_core::rng::Rng;
 use microstruct_core::special::{sum_unrolled4_compensated, welford_mean_var};
 use microstruct_core::volatility::{
-    estimate_bipower_variation, estimate_realized_kernel_from_log_prices_with_threads,
-    realized_autocovariance, BandwidthMode, BipowerConfig, BipowerResult, KernelType,
-    RealizedKernelConfig, RealizedKernelResult,
+    estimate_bipower_variation, estimate_bipower_variation_with_threads,
+    estimate_realized_kernel_from_log_prices_with_threads,
+    estimate_realized_kernel_with_precomputed_returns, realized_autocovariance, BandwidthMode,
+    BipowerConfig, BipowerResult, KernelType, RealizedKernelConfig, RealizedKernelResult,
 };
 use microstruct_core::vpin::{
-    estimate_vpin_with_threads, BvcDistribution, BvcMode, BvcPriceChangeMode, VpinConfig,
-    VpinResult,
+    estimate_vpin_from_soa_with_threads, estimate_vpin_with_threads, BvcDistribution, BvcMode,
+    BvcPriceChangeMode, VpinConfig, VpinResult,
 };
 
 const USAGE: &str = "\
@@ -776,7 +780,7 @@ fn execute_dataset_suite(ds: &FlexibleDataset, opts: &UnifiedOptions) -> Result<
             if let Some(k) = opts.lags {
                 dcfg.lag_selection = LagSelection::Fixed(k);
             }
-            let disc = estimate_price_discovery_with_threads(
+            let disc = estimate_price_discovery_compact_with_threads(
                 &mv.prices,
                 Some(&mv.venue_names),
                 &dcfg,
@@ -888,16 +892,433 @@ fn parse_unified_opts(
     })
 }
 
+fn panel_scalars_to_json(scalars: &[AssetLiquidityScalars], has_amihud: bool) -> JsonObject {
+    let roll_vals: Vec<f64> = scalars.iter().map(|s| s.roll_spread).collect();
+    let cs_vals: Vec<f64> = scalars.iter().map(|s| s.corwin_schultz_spread).collect();
+    let ar2_vals: Vec<f64> = scalars.iter().map(|s| s.abdi_ranaldo_two_day).collect();
+    let arp_vals: Vec<f64> = scalars.iter().map(|s| s.abdi_ranaldo_pooled).collect();
+    let mut obj = JsonObject::new();
+    obj.field_usize("n_assets", scalars.len())
+        .field_raw("roll_spread_summary", summary_stats_json(&roll_vals))
+        .field_raw("corwin_schultz_summary", summary_stats_json(&cs_vals))
+        .field_raw(
+            "abdi_ranaldo_two_day_summary",
+            summary_stats_json(&ar2_vals),
+        )
+        .field_raw("abdi_ranaldo_pooled_summary", summary_stats_json(&arp_vals));
+    if has_amihud {
+        let am_vals: Vec<f64> = scalars.iter().filter_map(|s| s.amihud_illiq).collect();
+        obj.field_raw("amihud_illiq_summary", summary_stats_json(&am_vals));
+    }
+    obj
+}
+
+fn run_single_ohlcv_soa_suite(
+    soa: &OhlcvSoa,
+    has_volume: bool,
+    has_taker_buy: bool,
+    opts: &UnifiedOptions,
+    out: &mut JsonObject,
+) -> Result<()> {
+    let n = soa.closes.len();
+    let total_vol = if has_volume && soa.has_positive_volume {
+        if soa.volumes.iter().any(|&v| v < 0.0) {
+            let pos_vols: Vec<f64> = soa.volumes.iter().map(|&v| v.max(0.0)).collect();
+            sum_unrolled4_compensated(&pos_vols)
+        } else {
+            sum_unrolled4_compensated(&soa.volumes)
+        }
+    } else {
+        0.0
+    };
+
+    let run_liq = matches!(
+        opts.estimator,
+        EstimatorFilter::Auto | EstimatorFilter::Liquidity
+    ) && n >= 4;
+    let run_vol = matches!(
+        opts.estimator,
+        EstimatorFilter::Auto | EstimatorFilter::Volatility
+    ) && n >= 4;
+    let run_vpin = matches!(
+        opts.estimator,
+        EstimatorFilter::Auto | EstimatorFilter::Vpin
+    ) && has_volume
+        && total_vol > 0.0
+        && n >= 10;
+
+    let compute_liq = |liq_threads: usize| -> Result<Option<JsonObject>> {
+        if !run_liq {
+            return Ok(None);
+        }
+        let vols_opt = if has_volume && total_vol > 0.0 {
+            Some(soa.volumes.as_slice())
+        } else {
+            None
+        };
+        let sc = estimate_asset_liquidity_scalars_with_threads(
+            &soa.highs,
+            &soa.lows,
+            &soa.closes,
+            vols_opt,
+            &PanelLiquidityConfig::default(),
+            liq_threads,
+        )?;
+        let mut liq = JsonObject::new();
+        liq.field_usize("n_obs", n)
+            .field_f64("roll_spread", sc.roll_spread)
+            .field_f64("roll_harris_signed", sc.roll_harris_signed)
+            .field_f64("roll_autocov", sc.roll_autocov)
+            .field_f64("corwin_schultz_spread", sc.corwin_schultz_spread)
+            .field_f64("corwin_schultz_untruncated", sc.corwin_schultz_untruncated)
+            .field_f64("corwin_schultz_vol", sc.corwin_schultz_vol)
+            .field_f64("corwin_schultz_frac_neg", sc.corwin_schultz_frac_neg)
+            .field_f64("abdi_ranaldo_two_day", sc.abdi_ranaldo_two_day)
+            .field_f64("abdi_ranaldo_pooled", sc.abdi_ranaldo_pooled)
+            .field_f64(
+                "abdi_ranaldo_mean_var_proxy",
+                sc.abdi_ranaldo_mean_var_proxy,
+            )
+            .field_f64("abdi_ranaldo_frac_neg", sc.abdi_ranaldo_frac_neg);
+        if let (Some(illiq), Some(raw), Some(med)) =
+            (sc.amihud_illiq, sc.amihud_raw, sc.amihud_median)
+        {
+            liq.field_f64("amihud_illiq", illiq)
+                .field_f64("amihud_raw", raw)
+                .field_f64("amihud_median", med)
+                .field_usize("amihud_valid_days", sc.amihud_valid_days)
+                .field_usize("amihud_zero_volume_days", sc.amihud_zero_volume_days);
+        }
+        Ok(Some(liq))
+    };
+
+    let compute_vol = |vol_threads: usize| -> Result<Option<JsonObject>> {
+        if !run_vol {
+            return Ok(None);
+        }
+        let mut log_prices = Vec::with_capacity(n);
+        for &c in &soa.closes {
+            if c > 0.0 {
+                log_prices.push(c.ln());
+            }
+        }
+        if log_prices.len() < 4 {
+            return Ok(None);
+        }
+        let mut returns = Vec::with_capacity(log_prices.len() - 1);
+        for i in 1..log_prices.len() {
+            returns.push(log_prices[i] - log_prices[i - 1]);
+        }
+        let mut rk_cfg = RealizedKernelConfig::default();
+        if let Some(h) = opts.bandwidth {
+            rk_cfg.bandwidth_mode = BandwidthMode::Fixed(h);
+        }
+        let rk = estimate_realized_kernel_with_precomputed_returns(
+            &log_prices,
+            &returns,
+            &rk_cfg,
+            vol_threads,
+        )?;
+        let bp = estimate_bipower_variation_with_threads(
+            &returns,
+            &BipowerConfig::default(),
+            vol_threads,
+        )?;
+        Ok(Some(volatility_results_to_json(&rk, &bp)))
+    };
+
+    let compute_vpin = |vpin_threads: usize| -> Result<Option<JsonObject>> {
+        if !run_vpin {
+            return Ok(None);
+        }
+        let bucket_volume = opts
+            .bucket_volume
+            .unwrap_or_else(|| (total_vol / 200.0).max(1e-6));
+        let est_buckets = (total_vol / bucket_volume).floor() as usize;
+        let window_buckets = opts
+            .window_buckets
+            .unwrap_or_else(|| est_buckets.clamp(1, 50));
+        if est_buckets < window_buckets || window_buckets == 0 {
+            return Ok(None);
+        }
+        let vcfg = VpinConfig {
+            bucket_volume,
+            window_buckets,
+            distribution: BvcDistribution::Normal,
+            price_change_mode: BvcPriceChangeMode::CloseToClose,
+            bvc_mode: BvcMode::TimeBar,
+            sigma_override: None,
+        };
+        let tb_slice = soa.taker_buy.as_deref();
+        match estimate_vpin_from_soa_with_threads(
+            &soa.opens,
+            &soa.closes,
+            &soa.volumes,
+            tb_slice,
+            &vcfg,
+            vpin_threads,
+        ) {
+            Ok(v_norm) => {
+                let mut vobj = vpin_result_to_json(&v_norm);
+                if has_taker_buy {
+                    if let Some(tb) = tb_slice {
+                        let vcfg_exact = VpinConfig {
+                            bvc_mode: BvcMode::ExactSignedVolume,
+                            ..vcfg
+                        };
+                        if let Ok(v_ex) = estimate_vpin_from_soa_with_threads(
+                            &soa.opens,
+                            &soa.closes,
+                            &soa.volumes,
+                            Some(tb),
+                            &vcfg_exact,
+                            1,
+                        ) {
+                            vobj.field_f64("exact_taker_mean_vpin", v_ex.mean_vpin)
+                                .field_f64("exact_taker_max_vpin", v_ex.max_vpin);
+                        }
+                    }
+                }
+                Ok(Some(vobj))
+            }
+            Err(e) if opts.estimator == EstimatorFilter::Vpin => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+
+    let active = usize::from(run_liq) + usize::from(run_vol) + usize::from(run_vpin);
+    let (liq_opt, vol_opt, vpin_opt) = if opts.threads > 1 && active >= 2 && n >= 16_384 {
+        let liq_threads = (opts.threads / 2).max(1);
+        let vol_threads = (opts.threads / 3).max(1);
+        let vpin_threads = (opts.threads / 4).max(1);
+        std::thread::scope(|scope| {
+            let h_liq = scope.spawn(|| compute_liq(liq_threads));
+            let h_vol = scope.spawn(|| compute_vol(vol_threads));
+            let vpin_res = compute_vpin(vpin_threads);
+            let liq_res = h_liq.join().unwrap_or_else(|_| {
+                Err(MicrostructError::NumericalInstability {
+                    context: "cli::single_ohlcv_soa",
+                    detail: "liquidity worker panicked".to_string(),
+                })
+            });
+            let vol_res = h_vol.join().unwrap_or_else(|_| {
+                Err(MicrostructError::NumericalInstability {
+                    context: "cli::single_ohlcv_soa",
+                    detail: "volatility worker panicked".to_string(),
+                })
+            });
+            (liq_res, vol_res, vpin_res)
+        })
+    } else {
+        (
+            compute_liq(opts.threads),
+            compute_vol(opts.threads),
+            compute_vpin(opts.threads),
+        )
+    };
+
+    if let Some(liq) = liq_opt? {
+        out.field_raw("liquidity", liq.to_pretty_json());
+    }
+    if let Some(vol) = vol_opt? {
+        out.field_raw("volatility", vol.to_pretty_json());
+    }
+    if let Some(vpin) = vpin_opt? {
+        out.field_raw("vpin", vpin.to_pretty_json());
+    }
+    Ok(())
+}
+
+fn execute_dataset_suite_soa(ds: &FlexibleSoaDataset, opts: &UnifiedOptions) -> Result<JsonObject> {
+    let mut estimates = JsonObject::new();
+    let mut ran_any = false;
+
+    if !ds.single_ohlcv.closes.is_empty()
+        && matches!(
+            opts.estimator,
+            EstimatorFilter::Auto
+                | EstimatorFilter::Liquidity
+                | EstimatorFilter::Volatility
+                | EstimatorFilter::Vpin
+        )
+    {
+        run_single_ohlcv_soa_suite(
+            &ds.single_ohlcv,
+            ds.has_volume,
+            ds.has_taker_buy_volume,
+            opts,
+            &mut estimates,
+        )?;
+        ran_any = true;
+    }
+
+    if !ds.panel_ohlcv_ranges.is_empty()
+        && matches!(
+            opts.estimator,
+            EstimatorFilter::Auto | EstimatorFilter::Liquidity
+        )
+    {
+        let pcfg = PanelLiquidityConfig {
+            num_threads: opts.threads,
+            ..PanelLiquidityConfig::default()
+        };
+        let has_amihud = ds.has_volume && ds.panel_ohlcv.has_positive_volume;
+        let vols_opt = if has_amihud {
+            Some(ds.panel_ohlcv.volumes.as_slice())
+        } else {
+            None
+        };
+        let raw_ranges: Vec<(usize, usize)> = ds
+            .panel_ohlcv_ranges
+            .iter()
+            .filter(|r| has_amihud || r.end - r.start >= 4)
+            .map(|r| (r.start, r.end))
+            .collect();
+        let scalars = estimate_panel_liquidity_soa(
+            &ds.panel_ohlcv.highs,
+            &ds.panel_ohlcv.lows,
+            &ds.panel_ohlcv.closes,
+            vols_opt,
+            &raw_ranges,
+            &pcfg,
+        )?;
+        estimates.field_raw(
+            "panel_liquidity",
+            panel_scalars_to_json(&scalars, has_amihud).to_pretty_json(),
+        );
+        ran_any = true;
+    }
+
+    if !ds.single_buy_sell.is_empty()
+        && matches!(opts.estimator, EstimatorFilter::Auto | EstimatorFilter::Pin)
+    {
+        let pin_cfg = PinConfig {
+            num_threads: opts.threads,
+            ..PinConfig::default()
+        };
+        let pin_res = estimate_pin(&ds.single_buy_sell, &pin_cfg)?;
+        estimates.field_raw("pin", pin_result_to_json(&pin_res).to_pretty_json());
+        ran_any = true;
+    }
+
+    if !ds.panel_buy_sell_ranges.is_empty()
+        && matches!(opts.estimator, EstimatorFilter::Auto | EstimatorFilter::Pin)
+    {
+        let pin_cfg = PinConfig {
+            num_threads: opts.threads,
+            ..PinConfig::default()
+        };
+        let slices: Vec<(&str, &[BuySellDay])> = ds
+            .panel_buy_sell_ranges
+            .iter()
+            .map(|r| (r.asset.as_str(), &ds.panel_buy_sell_flat[r.start..r.end]))
+            .collect();
+        let panel_pin = estimate_pin_panel(&slices, &pin_cfg)?;
+        let pin_vals: Vec<f64> = panel_pin.iter().map(|(_, r)| r.pin).collect();
+        let ll_vals: Vec<f64> = panel_pin.iter().map(|(_, r)| r.log_likelihood).collect();
+        let mut pp = JsonObject::new();
+        pp.field_usize("n_assets", panel_pin.len())
+            .field_raw("pin_summary", summary_stats_json(&pin_vals))
+            .field_raw("log_likelihood_summary", summary_stats_json(&ll_vals));
+        estimates.field_raw("panel_pin", pp.to_pretty_json());
+        ran_any = true;
+    }
+
+    if let Some(ref mv) = ds.multi_venue {
+        if matches!(
+            opts.estimator,
+            EstimatorFilter::Auto | EstimatorFilter::Discovery
+        ) {
+            let mut dcfg = PriceDiscoveryConfig::default();
+            if let Some(k) = opts.lags {
+                dcfg.lag_selection = LagSelection::Fixed(k);
+            }
+            let disc = estimate_price_discovery_compact_with_threads(
+                &mv.prices,
+                Some(&mv.venue_names),
+                &dcfg,
+                opts.threads,
+            )?;
+            estimates.field_raw(
+                "discovery",
+                discovery_result_to_json(&disc, opts.parity_mode).to_pretty_json(),
+            );
+            ran_any = true;
+        }
+    }
+
+    if ds.single_ohlcv.closes.is_empty()
+        && ds.panel_ohlcv_ranges.is_empty()
+        && ds.single_close.len() >= 4
+    {
+        let mut log_prices = Vec::with_capacity(ds.single_close.len());
+        let mut all_pos = true;
+        for &c in &ds.single_close {
+            if c > 0.0 {
+                log_prices.push(c.ln());
+            } else {
+                all_pos = false;
+                break;
+            }
+        }
+        if all_pos {
+            if matches!(
+                opts.estimator,
+                EstimatorFilter::Auto | EstimatorFilter::Liquidity
+            ) {
+                let roll = estimate_roll(&ds.single_close, &RollConfig::default())?;
+                let mut liq = JsonObject::new();
+                liq.field_f64("roll_spread", roll.spread)
+                    .field_f64("roll_harris_signed", roll.harris_signed_spread)
+                    .field_f64("roll_autocov", roll.autocovariance)
+                    .field_usize("n_return_pairs", roll.n_return_pairs);
+                estimates.field_raw("liquidity", liq.to_pretty_json());
+                ran_any = true;
+            }
+            if matches!(
+                opts.estimator,
+                EstimatorFilter::Auto | EstimatorFilter::Volatility
+            ) {
+                let mut rk_cfg = RealizedKernelConfig::default();
+                if let Some(h) = opts.bandwidth {
+                    rk_cfg.bandwidth_mode = BandwidthMode::Fixed(h);
+                }
+                let rk = estimate_realized_kernel_from_log_prices_with_threads(
+                    &log_prices,
+                    &rk_cfg,
+                    opts.threads,
+                )?;
+                let returns: Vec<f64> = log_prices.windows(2).map(|w| w[1] - w[0]).collect();
+                let bp = estimate_bipower_variation(&returns, &BipowerConfig::default())?;
+                estimates.field_raw(
+                    "volatility",
+                    volatility_results_to_json(&rk, &bp).to_pretty_json(),
+                );
+                ran_any = true;
+            }
+        }
+    }
+
+    if !ran_any {
+        return Err(MicrostructError::InvalidInput {
+            context: "cli",
+            detail: "input CSV did not contain compatible columns for the selected estimator"
+                .to_string(),
+        });
+    }
+    Ok(estimates)
+}
+
 fn cmd_estimate(args: &[String]) -> Result<()> {
     let input = require_opt(args, "--input")?;
     let opts = parse_unified_opts(args, false, false)?;
 
     let t_total = Instant::now();
-    let ds = read_flexible_csv(Path::new(input))?;
+    let ds = read_flexible_csv_soa(Path::new(input), opts.threads)?;
     let io_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
     let t_compute = Instant::now();
-    let estimates = execute_dataset_suite(&ds, &opts)?;
+    let estimates = execute_dataset_suite_soa(&ds, &opts)?;
     let compute_ms = t_compute.elapsed().as_secs_f64() * 1000.0;
     let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
@@ -950,22 +1371,22 @@ fn cmd_bench(args: &[String]) -> Result<()> {
     }
     let opts = parse_unified_opts(args, false, false)?;
 
-    // Cold end-to-end run (includes CSV parsing + first compute pass).
+    // Cold end-to-end run (parallel SoA CSV parsing + first compute pass).
     let t_cold_start = Instant::now();
-    let ds = read_flexible_csv(Path::new(input))?;
+    let ds = read_flexible_csv_soa(Path::new(input), opts.threads)?;
     let io_ms = t_cold_start.elapsed().as_secs_f64() * 1000.0;
 
     let t_cold_compute = Instant::now();
-    let cold_estimates = execute_dataset_suite(&ds, &opts)?;
+    let cold_estimates = execute_dataset_suite_soa(&ds, &opts)?;
     let cold_compute_ms = t_cold_compute.elapsed().as_secs_f64() * 1000.0;
     let cold_e2e_ms = t_cold_start.elapsed().as_secs_f64() * 1000.0;
 
-    // Warm compute runs on parsed in-memory buffers.
+    // Warm compute runs on parsed in-memory SoA buffers.
     let mut warm_runs_ms = Vec::with_capacity(runs);
     let mut last_estimates = cold_estimates;
     for _ in 0..runs {
         let t_warm = Instant::now();
-        last_estimates = execute_dataset_suite(&ds, &opts)?;
+        last_estimates = execute_dataset_suite_soa(&ds, &opts)?;
         warm_runs_ms.push(t_warm.elapsed().as_secs_f64() * 1000.0);
     }
 
@@ -981,6 +1402,38 @@ fn cmd_bench(args: &[String]) -> Result<()> {
         }
     }
     let median_e2e_ms = io_ms + median_warm_ms;
+
+    // Thread scaling measurement: 1 thread vs N threads.
+    let threads_1_ms = if opts.threads == 1 {
+        median_warm_ms
+    } else {
+        let t1_runs = if median_warm_ms > 150.0 {
+            1
+        } else {
+            runs.min(3)
+        };
+        let opts_1 = UnifiedOptions { threads: 1, ..opts };
+        let mut r1 = Vec::with_capacity(t1_runs);
+        for _ in 0..t1_runs {
+            let t_s = Instant::now();
+            let _ = execute_dataset_suite_soa(&ds, &opts_1)?;
+            r1.push(t_s.elapsed().as_secs_f64() * 1000.0);
+        }
+        median_f64(&r1)
+    };
+    let mut ts_obj = JsonObject::new();
+    ts_obj
+        .field_f64("threads_1_ms", threads_1_ms)
+        .field_usize("threads_n", opts.threads)
+        .field_f64("threads_n_ms", median_warm_ms)
+        .field_f64(
+            "speedup",
+            if median_warm_ms > 0.0 {
+                threads_1_ms / median_warm_ms
+            } else {
+                0.0
+            },
+        );
 
     let mut out = JsonObject::new();
     out.field_str("command", "bench")
@@ -998,6 +1451,8 @@ fn cmd_bench(args: &[String]) -> Result<()> {
         .field_f64("max_warm_ms", max_warm_ms)
         .field_f64("median_e2e_ms", median_e2e_ms)
         .field_f64("median_ms", median_warm_ms)
+        .field_f64("scale_ms_median", median_warm_ms)
+        .field_raw("threads_scaling", ts_obj.to_compact_json())
         .field_raw("estimates", last_estimates.to_pretty_json());
 
     emit_json(args, &out.to_pretty_json())

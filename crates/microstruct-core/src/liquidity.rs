@@ -389,17 +389,14 @@ pub fn estimate_corwin_schultz(
         let h2 = highs[t - 1].max(h_star);
         let l2 = lows[t - 1].min(l_star);
         let hl2 = (h2 / l2).ln();
-        let gamma = hl2 * hl2;
-
         let sqrt_beta = beta.sqrt();
-        let sqrt_gamma = gamma.sqrt();
-        let alpha = sqrt2_plus_1 * (sqrt_beta - sqrt_gamma);
+        let alpha = sqrt2_plus_1 * (sqrt_beta - hl2);
         let s_raw = 2.0 * (0.5 * alpha).tanh();
         if s_raw < 0.0 {
             n_neg += 1;
         }
         let s_trunc = s_raw.max(0.0);
-        let vol = (sqrt2_plus_1 * ((2.0 * gamma).sqrt() - sqrt_beta) / vol_denom).max(0.0);
+        let vol = (sqrt2_plus_1 * (SQRT_2 * hl2 - sqrt_beta) / vol_denom).max(0.0);
 
         daily_alpha.push(alpha);
         daily_untruncated_spreads.push(s_raw);
@@ -587,6 +584,991 @@ pub fn estimate_amihud(
         n_zero_volume_days,
         daily_ratios,
     })
+}
+
+/// Scalar summary of all four low-frequency liquidity estimators for a single asset
+/// without allocating per-day output series vectors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AssetLiquidityScalars {
+    /// Number of daily observations processed for this asset.
+    pub n_days: usize,
+    /// Roll (1984) truncated effective spread.
+    pub roll_spread: f64,
+    /// Harris (1990) signed effective spread.
+    pub roll_harris_signed: f64,
+    /// First-order return autocovariance.
+    pub roll_autocov: f64,
+    /// Corwin & Schultz (2012) mean zero-truncated spread.
+    pub corwin_schultz_spread: f64,
+    /// Corwin & Schultz (2012) mean untruncated spread.
+    pub corwin_schultz_untruncated: f64,
+    /// Corwin & Schultz (2012) mean implied high-low volatility.
+    pub corwin_schultz_vol: f64,
+    /// Corwin & Schultz (2012) fraction of negative two-day spreads.
+    pub corwin_schultz_frac_neg: f64,
+    /// Abdi & Ranaldo (2017) two-day corrected spread.
+    pub abdi_ranaldo_two_day: f64,
+    /// Abdi & Ranaldo (2017) asymptotic pooled spread.
+    pub abdi_ranaldo_pooled: f64,
+    /// Abdi & Ranaldo (2017) mean raw variance proxy.
+    pub abdi_ranaldo_mean_var_proxy: f64,
+    /// Abdi & Ranaldo (2017) fraction of negative variance proxies.
+    pub abdi_ranaldo_frac_neg: f64,
+    /// Amihud (2002) scaled illiquidity ratio (`None` if volume disabled or all zero).
+    pub amihud_illiq: Option<f64>,
+    /// Amihud (2002) unscaled illiquidity ratio.
+    pub amihud_raw: Option<f64>,
+    /// Amihud (2002) scaled median ratio.
+    pub amihud_median: Option<f64>,
+    /// Count of valid positive dollar-volume days for Amihud.
+    pub amihud_valid_days: usize,
+    /// Count of zero dollar-volume days skipped for Amihud.
+    pub amihud_zero_volume_days: usize,
+}
+
+/// Reusable scratch workspace eliminating per-asset heap allocations in liquidity panel loops.
+#[derive(Debug, Default, Clone)]
+pub struct LiquidityWorkspace {
+    returns: Vec<f64>,
+    amihud_scratch: Vec<f64>,
+}
+
+impl LiquidityWorkspace {
+    /// Creates an empty reusable liquidity workspace.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-allocates workspace buffers for assets up to `capacity` days.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            returns: Vec::with_capacity(capacity),
+            amihud_scratch: Vec::with_capacity(capacity),
+        }
+    }
+}
+
+#[inline]
+fn neumaier_step(sum: &mut f64, comp: &mut f64, x: f64) {
+    let s = *sum;
+    let t = s + x;
+    if s.abs() >= x.abs() {
+        *comp += (s - t) + x;
+    } else {
+        *comp += (x - t) + s;
+    }
+    *sum = t;
+}
+
+/// Single-pass fused liquidity estimator computing Roll (1984), Corwin-Schultz (2012),
+/// Abdi-Ranaldo (2017), and optional Amihud (2002) scalars with a reusable workspace,
+/// computing `ln(H)`, `ln(L)`, and `ln(C)` only once per bar.
+pub fn estimate_asset_liquidity_scalars_with_ws(
+    highs: &[f64],
+    lows: &[f64],
+    closes: &[f64],
+    volumes: Option<&[f64]>,
+    config: &PanelLiquidityConfig,
+    ws: &mut LiquidityWorkspace,
+) -> Result<AssetLiquidityScalars> {
+    const CTX: &str = "liquidity::estimate_asset_liquidity_scalars_with_ws";
+    let n = highs.len();
+    if lows.len() != n || closes.len() != n {
+        return Err(MicrostructError::DimensionMismatch {
+            expected: format!("equal lengths ({n})"),
+            actual: format!("highs={}, lows={}, closes={}", n, lows.len(), closes.len()),
+            context: CTX,
+        });
+    }
+    if let Some(vols) = volumes {
+        if vols.len() != n {
+            return Err(MicrostructError::DimensionMismatch {
+                expected: format!("equal lengths ({n})"),
+                actual: format!("closes={n}, volumes={}", vols.len()),
+                context: CTX,
+            });
+        }
+        if !config.amihud.scale.is_finite() || config.amihud.scale <= 0.0 {
+            return Err(MicrostructError::InvalidInput {
+                context: CTX,
+                detail: format!(
+                    "amihud scale must be finite and > 0, got {}",
+                    config.amihud.scale
+                ),
+            });
+        }
+    }
+    let min_prices = match config.roll.cov_mode {
+        RollCovMode::SamplePair => 4,
+        RollCovMode::BiasedAutocov => 3,
+    };
+    if n < min_prices {
+        return Err(MicrostructError::InsufficientObservations {
+            required: min_prices,
+            actual: n,
+            context: CTX,
+        });
+    }
+
+    ws.returns.clear();
+    ws.returns.reserve(n - 1);
+    if volumes.is_some() {
+        ws.amihud_scratch.clear();
+        ws.amihud_scratch.reserve(n - 1);
+    }
+
+    let sqrt2_plus_1 = SQRT_2 + 1.0;
+    let vol_denom = (8.0 * LN_2).sqrt();
+
+    let (h0, l0, c0) = (highs[0], lows[0], closes[0]);
+    if !h0.is_finite() || !l0.is_finite() || !c0.is_finite() {
+        return Err(MicrostructError::NonFiniteValue {
+            context: CTX,
+            index: Some(0),
+        });
+    }
+    if h0 <= 0.0 || l0 <= 0.0 || c0 <= 0.0 || h0 < l0 {
+        return Err(MicrostructError::InvalidInput {
+            context: CTX,
+            detail: format!("invalid OHLC at index 0: H={h0}, L={l0}, C={c0}"),
+        });
+    }
+    if let Some(vols) = volumes {
+        if !vols[0].is_finite() {
+            return Err(MicrostructError::NonFiniteValue {
+                context: CTX,
+                index: Some(0),
+            });
+        }
+        if vols[0] < 0.0 {
+            return Err(MicrostructError::InvalidInput {
+                context: CTX,
+                detail: format!("volume must be >= 0 at index 0, got {}", vols[0]),
+            });
+        }
+    }
+
+    let mut prev_ln_h = h0.ln();
+    let mut prev_ln_l = l0.ln();
+    let mut prev_ln_c = c0.ln();
+    let mut prev_hl = prev_ln_h - prev_ln_l;
+    let mut prev_hl_sq = prev_hl * prev_hl;
+    let mut prev_eta = 0.5 * (prev_ln_h + prev_ln_l);
+    let mut prev_h = h0;
+    let mut prev_l = l0;
+    let mut prev_c = c0;
+
+    let mut cs_trunc_sum = 0.0;
+    let mut cs_trunc_comp = 0.0;
+    let mut cs_raw_sum = 0.0;
+    let mut cs_raw_comp = 0.0;
+    let mut cs_vol_sum = 0.0;
+    let mut cs_vol_comp = 0.0;
+    let mut cs_neg = 0usize;
+
+    let mut ar_v_sum = 0.0;
+    let mut ar_v_comp = 0.0;
+    let mut ar_s_sum = 0.0;
+    let mut ar_s_comp = 0.0;
+    let mut ar_neg = 0usize;
+
+    let mut am_raw_sum = 0.0;
+    let mut am_raw_comp = 0.0;
+    let mut am_zero = 0usize;
+
+    for t in 1..n {
+        let h = highs[t];
+        let l = lows[t];
+        let c = closes[t];
+        if !h.is_finite() || !l.is_finite() || !c.is_finite() {
+            return Err(MicrostructError::NonFiniteValue {
+                context: CTX,
+                index: Some(t),
+            });
+        }
+        if h <= 0.0 || l <= 0.0 || c <= 0.0 || h < l {
+            return Err(MicrostructError::InvalidInput {
+                context: CTX,
+                detail: format!("invalid OHLC at index {t}: H={h}, L={l}, C={c}"),
+            });
+        }
+        let ln_h = h.ln();
+        let ln_l = l.ln();
+        let ln_c = c.ln();
+
+        // 1. Roll return (reusing ln_c computed once).
+        let r_log = ln_c - prev_ln_c;
+        let r_roll = match config.roll.return_mode {
+            RollReturnMode::LogReturn => r_log,
+            RollReturnMode::SimpleReturn => (c - prev_c) / prev_c,
+            RollReturnMode::PriceChange => c - prev_c,
+        };
+        ws.returns.push(r_roll);
+
+        // 2. Corwin-Schultz two-day spread & volatility.
+        let curr_hl = ln_h - ln_l;
+        let curr_hl_sq = curr_hl * curr_hl;
+        let beta = prev_hl_sq + curr_hl_sq;
+        let (hl2, adjusted) = match config.corwin_schultz.overnight_adjustment {
+            OvernightAdjustment::None => (0.0, false),
+            OvernightAdjustment::AdditiveTwoDay => {
+                if l > prev_c {
+                    let gap = l - prev_c;
+                    let h_star = h - gap;
+                    let h2 = prev_h.max(h_star);
+                    let l2 = prev_l.min(prev_c);
+                    ((h2 / l2).ln(), true)
+                } else if h < prev_c {
+                    let gap = prev_c - h;
+                    let l_star = l + gap;
+                    let h2 = prev_h.max(prev_c);
+                    let l2 = prev_l.min(l_star);
+                    ((h2 / l2).ln(), true)
+                } else {
+                    (0.0, false)
+                }
+            }
+            OvernightAdjustment::Multiplicative => {
+                if l > prev_c {
+                    let ratio = prev_c / l;
+                    let h_star = h * ratio;
+                    let h2 = prev_h.max(h_star);
+                    let l2 = prev_l.min(prev_c);
+                    ((h2 / l2).ln(), true)
+                } else if h < prev_c {
+                    let ratio = prev_c / h;
+                    let l_star = l * ratio;
+                    let h2 = prev_h.max(prev_c);
+                    let l2 = prev_l.min(l_star);
+                    ((h2 / l2).ln(), true)
+                } else {
+                    (0.0, false)
+                }
+            }
+        };
+        let hl2 = if adjusted {
+            hl2
+        } else if h >= prev_h {
+            if l <= prev_l {
+                curr_hl
+            } else {
+                ln_h - prev_ln_l
+            }
+        } else if l <= prev_l {
+            prev_ln_h - ln_l
+        } else {
+            prev_hl
+        };
+        let sqrt_beta = beta.sqrt();
+        let alpha = sqrt2_plus_1 * (sqrt_beta - hl2);
+        let s_raw = 2.0 * (0.5 * alpha).tanh();
+        if s_raw < 0.0 {
+            cs_neg += 1;
+        }
+        neumaier_step(&mut cs_raw_sum, &mut cs_raw_comp, s_raw);
+        neumaier_step(&mut cs_trunc_sum, &mut cs_trunc_comp, s_raw.max(0.0));
+        let vol = (sqrt2_plus_1 * (SQRT_2 * hl2 - sqrt_beta) / vol_denom).max(0.0);
+        neumaier_step(&mut cs_vol_sum, &mut cs_vol_comp, vol);
+
+        // 3. Abdi-Ranaldo close-high-low variance proxy (reusing ln_h, ln_l, prev_ln_c).
+        let curr_eta = 0.5 * (ln_h + ln_l);
+        let v_t = 4.0 * (prev_ln_c - prev_eta) * (prev_ln_c - curr_eta);
+        if v_t < 0.0 {
+            ar_neg += 1;
+        }
+        neumaier_step(&mut ar_v_sum, &mut ar_v_comp, v_t);
+        neumaier_step(&mut ar_s_sum, &mut ar_s_comp, v_t.max(0.0).sqrt());
+
+        // 4. Amihud illiquidity ratio (optional).
+        if let Some(vols) = volumes {
+            let v = vols[t];
+            if !v.is_finite() {
+                return Err(MicrostructError::NonFiniteValue {
+                    context: CTX,
+                    index: Some(t),
+                });
+            }
+            if v < 0.0 {
+                return Err(MicrostructError::InvalidInput {
+                    context: CTX,
+                    detail: format!("volume must be >= 0 at index {t}, got {v}"),
+                });
+            }
+            let dvol = c * v;
+            if dvol <= 0.0 {
+                am_zero += 1;
+            } else {
+                let r_am = match config.amihud.return_mode {
+                    AmihudReturnMode::SimpleReturn => (c - prev_c) / prev_c,
+                    AmihudReturnMode::LogReturn => r_log,
+                };
+                let raw = r_am.abs() / dvol;
+                neumaier_step(&mut am_raw_sum, &mut am_raw_comp, raw);
+                ws.amihud_scratch.push(config.amihud.scale * raw);
+            }
+        }
+
+        prev_ln_h = ln_h;
+        prev_ln_l = ln_l;
+        prev_ln_c = ln_c;
+        prev_hl = curr_hl;
+        prev_hl_sq = curr_hl_sq;
+        prev_eta = curr_eta;
+        prev_h = h;
+        prev_l = l;
+        prev_c = c;
+    }
+
+    let t_ret = ws.returns.len();
+    let n_pairs = t_ret - 1;
+    let roll_autocov = match config.roll.cov_mode {
+        RollCovMode::SamplePair => {
+            let mean1 = sum_unrolled4_compensated(&ws.returns[1..]) / (n_pairs as f64);
+            let mean0 = sum_unrolled4_compensated(&ws.returns[..n_pairs]) / (n_pairs as f64);
+            dot_shifted_unrolled4_compensated(
+                &ws.returns[1..],
+                mean1,
+                &ws.returns[..n_pairs],
+                mean0,
+            ) / ((n_pairs - 1) as f64)
+        }
+        RollCovMode::BiasedAutocov => {
+            let mean = sum_unrolled4_compensated(&ws.returns) / (t_ret as f64);
+            dot_shifted_unrolled4_compensated(&ws.returns[1..], mean, &ws.returns[..n_pairs], mean)
+                / (t_ret as f64)
+        }
+    };
+    let roll_spread = if roll_autocov < 0.0 {
+        2.0 * (-roll_autocov).sqrt()
+    } else {
+        0.0
+    };
+    let roll_harris_signed = if roll_autocov < 0.0 {
+        2.0 * (-roll_autocov).sqrt()
+    } else if roll_autocov > 0.0 {
+        -2.0 * roll_autocov.sqrt()
+    } else {
+        0.0
+    };
+
+    let nf = (n - 1) as f64;
+    let ar_mean_var = (ar_v_sum + ar_v_comp) / nf;
+
+    let (amihud_illiq, amihud_raw, amihud_median, amihud_valid_days) = if volumes.is_some() {
+        let valid = ws.amihud_scratch.len();
+        if valid > 0 {
+            let raw = (am_raw_sum + am_raw_comp) / (valid as f64);
+            let scaled = config.amihud.scale * raw;
+            let mid = valid / 2;
+            let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+            let (_, hi_ref, _) = ws.amihud_scratch.select_nth_unstable_by(mid, cmp);
+            let hi = *hi_ref;
+            let med = if valid % 2 == 1 {
+                hi
+            } else {
+                let lo = ws.amihud_scratch[..mid]
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                0.5 * (lo + hi)
+            };
+            (Some(scaled), Some(raw), Some(med), valid)
+        } else {
+            (None, None, None, 0)
+        }
+    } else {
+        (None, None, None, 0)
+    };
+
+    Ok(AssetLiquidityScalars {
+        n_days: n,
+        roll_spread,
+        roll_harris_signed,
+        roll_autocov,
+        corwin_schultz_spread: (cs_trunc_sum + cs_trunc_comp) / nf,
+        corwin_schultz_untruncated: (cs_raw_sum + cs_raw_comp) / nf,
+        corwin_schultz_vol: (cs_vol_sum + cs_vol_comp) / nf,
+        corwin_schultz_frac_neg: (cs_neg as f64) / nf,
+        abdi_ranaldo_two_day: (ar_s_sum + ar_s_comp) / nf,
+        abdi_ranaldo_pooled: ar_mean_var.max(0.0).sqrt(),
+        abdi_ranaldo_mean_var_proxy: ar_mean_var,
+        abdi_ranaldo_frac_neg: (ar_neg as f64) / nf,
+        amihud_illiq,
+        amihud_raw,
+        amihud_median,
+        amihud_valid_days,
+        amihud_zero_volume_days: am_zero,
+    })
+}
+
+/// Parallelized single-asset fused liquidity estimator for large intraday series (`n >= 32,768`).
+///
+/// Splits the OHLC(V) bars across `num_threads` contiguous chunks with 1-bar boundary overlap
+/// via `std::thread::scope`, reusing `hl2` without redundant divisions/`ln()`/`sqrt()`, and
+/// merging Neumaier compensated accumulators deterministically in chunk order.
+pub fn estimate_asset_liquidity_scalars_with_threads(
+    highs: &[f64],
+    lows: &[f64],
+    closes: &[f64],
+    volumes: Option<&[f64]>,
+    config: &PanelLiquidityConfig,
+    num_threads: usize,
+) -> Result<AssetLiquidityScalars> {
+    const CTX: &str = "liquidity::estimate_asset_liquidity_scalars_with_threads";
+    let n = highs.len();
+    let resolved = if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+    } else {
+        num_threads
+    }
+    .max(1);
+
+    if resolved == 1 || n < 32_768 {
+        let mut ws = LiquidityWorkspace::with_capacity(n);
+        return estimate_asset_liquidity_scalars_with_ws(
+            highs, lows, closes, volumes, config, &mut ws,
+        );
+    }
+
+    if lows.len() != n || closes.len() != n {
+        return Err(MicrostructError::DimensionMismatch {
+            expected: format!("equal lengths ({n})"),
+            actual: format!("highs={}, lows={}, closes={}", n, lows.len(), closes.len()),
+            context: CTX,
+        });
+    }
+    if let Some(vols) = volumes {
+        if vols.len() != n {
+            return Err(MicrostructError::DimensionMismatch {
+                expected: format!("equal lengths ({n})"),
+                actual: format!("closes={n}, volumes={}", vols.len()),
+                context: CTX,
+            });
+        }
+        if !config.amihud.scale.is_finite() || config.amihud.scale <= 0.0 {
+            return Err(MicrostructError::InvalidInput {
+                context: CTX,
+                detail: format!(
+                    "amihud scale must be finite and > 0, got {}",
+                    config.amihud.scale
+                ),
+            });
+        }
+        if !vols[0].is_finite() {
+            return Err(MicrostructError::NonFiniteValue {
+                context: CTX,
+                index: Some(0),
+            });
+        }
+        if vols[0] < 0.0 {
+            return Err(MicrostructError::InvalidInput {
+                context: CTX,
+                detail: format!("volume must be >= 0 at index 0, got {}", vols[0]),
+            });
+        }
+    }
+    let (h0, l0, c0) = (highs[0], lows[0], closes[0]);
+    if !h0.is_finite() || !l0.is_finite() || !c0.is_finite() {
+        return Err(MicrostructError::NonFiniteValue {
+            context: CTX,
+            index: Some(0),
+        });
+    }
+    if h0 <= 0.0 || l0 <= 0.0 || c0 <= 0.0 || h0 < l0 {
+        return Err(MicrostructError::InvalidInput {
+            context: CTX,
+            detail: format!("invalid OHLC at index 0: H={h0}, L={l0}, C={c0}"),
+        });
+    }
+
+    struct ChunkAcc {
+        returns: Vec<f64>,
+        amihud_vals: Vec<f64>,
+        cs_trunc_sum: f64,
+        cs_trunc_comp: f64,
+        cs_raw_sum: f64,
+        cs_raw_comp: f64,
+        cs_vol_sum: f64,
+        cs_vol_comp: f64,
+        cs_neg: usize,
+        ar_v_sum: f64,
+        ar_v_comp: f64,
+        ar_s_sum: f64,
+        ar_s_comp: f64,
+        ar_neg: usize,
+        am_raw_sum: f64,
+        am_raw_comp: f64,
+        am_zero: usize,
+    }
+
+    let n_pairs_total = n - 1;
+    let n_workers = resolved.min((n_pairs_total / 8_192).max(1)).max(1);
+    let chunk_len = n_pairs_total.div_ceil(n_workers);
+    let sqrt2_plus_1 = SQRT_2 + 1.0;
+    let vol_denom = (8.0 * LN_2).sqrt();
+
+    let chunk_results: Vec<Result<ChunkAcc>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_workers);
+        for w in 0..n_workers {
+            let start = 1 + w * chunk_len;
+            if start >= n {
+                break;
+            }
+            let end = (start + chunk_len).min(n);
+            handles.push(scope.spawn(move || -> Result<ChunkAcc> {
+                let len = end - start;
+                let mut returns = Vec::with_capacity(len);
+                let mut amihud_vals = if volumes.is_some() {
+                    Vec::with_capacity(len)
+                } else {
+                    Vec::new()
+                };
+
+                let ph = highs[start - 1];
+                let pl = lows[start - 1];
+                let pc = closes[start - 1];
+                if !ph.is_finite() || !pl.is_finite() || !pc.is_finite() {
+                    return Err(MicrostructError::NonFiniteValue {
+                        context: CTX,
+                        index: Some(start - 1),
+                    });
+                }
+                if ph <= 0.0 || pl <= 0.0 || pc <= 0.0 || ph < pl {
+                    return Err(MicrostructError::InvalidInput {
+                        context: CTX,
+                        detail: format!(
+                            "invalid OHLC at index {}: H={ph}, L={pl}, C={pc}",
+                            start - 1
+                        ),
+                    });
+                }
+                let mut prev_ln_h = ph.ln();
+                let mut prev_ln_l = pl.ln();
+                let mut prev_ln_c = pc.ln();
+                let mut prev_hl = prev_ln_h - prev_ln_l;
+                let mut prev_hl_sq = prev_hl * prev_hl;
+                let mut prev_eta = 0.5 * (prev_ln_h + prev_ln_l);
+                let mut prev_h = ph;
+                let mut prev_l = pl;
+                let mut prev_c = pc;
+
+                let mut acc = ChunkAcc {
+                    returns: Vec::new(),
+                    amihud_vals: Vec::new(),
+                    cs_trunc_sum: 0.0,
+                    cs_trunc_comp: 0.0,
+                    cs_raw_sum: 0.0,
+                    cs_raw_comp: 0.0,
+                    cs_vol_sum: 0.0,
+                    cs_vol_comp: 0.0,
+                    cs_neg: 0,
+                    ar_v_sum: 0.0,
+                    ar_v_comp: 0.0,
+                    ar_s_sum: 0.0,
+                    ar_s_comp: 0.0,
+                    ar_neg: 0,
+                    am_raw_sum: 0.0,
+                    am_raw_comp: 0.0,
+                    am_zero: 0,
+                };
+
+                let ov_mode = config.corwin_schultz.overnight_adjustment;
+                let roll_mode = config.roll.return_mode;
+                let am_mode = config.amihud.return_mode;
+                let am_scale = config.amihud.scale;
+
+                for t in start..end {
+                    let h = highs[t];
+                    let l = lows[t];
+                    let c = closes[t];
+                    if !h.is_finite() || !l.is_finite() || !c.is_finite() {
+                        return Err(MicrostructError::NonFiniteValue {
+                            context: CTX,
+                            index: Some(t),
+                        });
+                    }
+                    if h <= 0.0 || l <= 0.0 || c <= 0.0 || h < l {
+                        return Err(MicrostructError::InvalidInput {
+                            context: CTX,
+                            detail: format!("invalid OHLC at index {t}: H={h}, L={l}, C={c}"),
+                        });
+                    }
+                    let ln_h = h.ln();
+                    let ln_l = l.ln();
+                    let ln_c = c.ln();
+
+                    let r_log = ln_c - prev_ln_c;
+                    let r_roll = match roll_mode {
+                        RollReturnMode::LogReturn => r_log,
+                        RollReturnMode::SimpleReturn => (c - prev_c) / prev_c,
+                        RollReturnMode::PriceChange => c - prev_c,
+                    };
+                    returns.push(r_roll);
+
+                    let curr_hl = ln_h - ln_l;
+                    let curr_hl_sq = curr_hl * curr_hl;
+                    let beta = prev_hl_sq + curr_hl_sq;
+                    let (hl2, adjusted) = match ov_mode {
+                        OvernightAdjustment::None => (0.0, false),
+                        OvernightAdjustment::AdditiveTwoDay => {
+                            if l > prev_c {
+                                let h2 = prev_h.max(h - (l - prev_c));
+                                let l2 = prev_l.min(prev_c);
+                                ((h2 / l2).ln(), true)
+                            } else if h < prev_c {
+                                let h2 = prev_h.max(prev_c);
+                                let l2 = prev_l.min(l + (prev_c - h));
+                                ((h2 / l2).ln(), true)
+                            } else {
+                                (0.0, false)
+                            }
+                        }
+                        OvernightAdjustment::Multiplicative => {
+                            if l > prev_c {
+                                let h2 = prev_h.max(h * (prev_c / l));
+                                let l2 = prev_l.min(prev_c);
+                                ((h2 / l2).ln(), true)
+                            } else if h < prev_c {
+                                let h2 = prev_h.max(prev_c);
+                                let l2 = prev_l.min(l * (prev_c / h));
+                                ((h2 / l2).ln(), true)
+                            } else {
+                                (0.0, false)
+                            }
+                        }
+                    };
+                    let hl2 = if adjusted {
+                        hl2
+                    } else if h >= prev_h {
+                        if l <= prev_l {
+                            curr_hl
+                        } else {
+                            ln_h - prev_ln_l
+                        }
+                    } else if l <= prev_l {
+                        prev_ln_h - ln_l
+                    } else {
+                        prev_hl
+                    };
+                    let sqrt_beta = beta.sqrt();
+                    let alpha = sqrt2_plus_1 * (sqrt_beta - hl2);
+                    let s_raw = 2.0 * (0.5 * alpha).tanh();
+                    if s_raw < 0.0 {
+                        acc.cs_neg += 1;
+                    }
+                    neumaier_step(&mut acc.cs_raw_sum, &mut acc.cs_raw_comp, s_raw);
+                    neumaier_step(
+                        &mut acc.cs_trunc_sum,
+                        &mut acc.cs_trunc_comp,
+                        s_raw.max(0.0),
+                    );
+                    let vol = (sqrt2_plus_1 * (SQRT_2 * hl2 - sqrt_beta) / vol_denom).max(0.0);
+                    neumaier_step(&mut acc.cs_vol_sum, &mut acc.cs_vol_comp, vol);
+
+                    let curr_eta = 0.5 * (ln_h + ln_l);
+                    let v_t = 4.0 * (prev_ln_c - prev_eta) * (prev_ln_c - curr_eta);
+                    if v_t < 0.0 {
+                        acc.ar_neg += 1;
+                    }
+                    neumaier_step(&mut acc.ar_v_sum, &mut acc.ar_v_comp, v_t);
+                    neumaier_step(&mut acc.ar_s_sum, &mut acc.ar_s_comp, v_t.max(0.0).sqrt());
+
+                    if let Some(vols) = volumes {
+                        let v = vols[t];
+                        if !v.is_finite() {
+                            return Err(MicrostructError::NonFiniteValue {
+                                context: CTX,
+                                index: Some(t),
+                            });
+                        }
+                        if v < 0.0 {
+                            return Err(MicrostructError::InvalidInput {
+                                context: CTX,
+                                detail: format!("volume must be >= 0 at index {t}, got {v}"),
+                            });
+                        }
+                        let dvol = c * v;
+                        if dvol <= 0.0 {
+                            acc.am_zero += 1;
+                        } else {
+                            let r_am = match am_mode {
+                                AmihudReturnMode::SimpleReturn => (c - prev_c) / prev_c,
+                                AmihudReturnMode::LogReturn => r_log,
+                            };
+                            let raw = r_am.abs() / dvol;
+                            neumaier_step(&mut acc.am_raw_sum, &mut acc.am_raw_comp, raw);
+                            amihud_vals.push(am_scale * raw);
+                        }
+                    }
+
+                    prev_ln_h = ln_h;
+                    prev_ln_l = ln_l;
+                    prev_ln_c = ln_c;
+                    prev_hl = curr_hl;
+                    prev_hl_sq = curr_hl_sq;
+                    prev_eta = curr_eta;
+                    prev_h = h;
+                    prev_l = l;
+                    prev_c = c;
+                }
+
+                acc.returns = returns;
+                acc.amihud_vals = amihud_vals;
+                Ok(acc)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(res) => res,
+                Err(_) => Err(MicrostructError::NumericalInstability {
+                    context: CTX,
+                    detail: "worker thread terminated unexpectedly".to_string(),
+                }),
+            })
+            .collect()
+    });
+
+    let mut all_returns = Vec::with_capacity(n_pairs_total);
+    let mut amihud_scratch = if volumes.is_some() {
+        Vec::with_capacity(n_pairs_total)
+    } else {
+        Vec::new()
+    };
+    let mut cs_trunc_sum = 0.0;
+    let mut cs_trunc_comp = 0.0;
+    let mut cs_raw_sum = 0.0;
+    let mut cs_raw_comp = 0.0;
+    let mut cs_vol_sum = 0.0;
+    let mut cs_vol_comp = 0.0;
+    let mut cs_neg = 0usize;
+    let mut ar_v_sum = 0.0;
+    let mut ar_v_comp = 0.0;
+    let mut ar_s_sum = 0.0;
+    let mut ar_s_comp = 0.0;
+    let mut ar_neg = 0usize;
+    let mut am_raw_sum = 0.0;
+    let mut am_raw_comp = 0.0;
+    let mut am_zero = 0usize;
+
+    for res in chunk_results {
+        let c = res?;
+        all_returns.extend_from_slice(&c.returns);
+        if volumes.is_some() {
+            amihud_scratch.extend_from_slice(&c.amihud_vals);
+        }
+        neumaier_step(
+            &mut cs_trunc_sum,
+            &mut cs_trunc_comp,
+            c.cs_trunc_sum + c.cs_trunc_comp,
+        );
+        neumaier_step(
+            &mut cs_raw_sum,
+            &mut cs_raw_comp,
+            c.cs_raw_sum + c.cs_raw_comp,
+        );
+        neumaier_step(
+            &mut cs_vol_sum,
+            &mut cs_vol_comp,
+            c.cs_vol_sum + c.cs_vol_comp,
+        );
+        cs_neg += c.cs_neg;
+        neumaier_step(&mut ar_v_sum, &mut ar_v_comp, c.ar_v_sum + c.ar_v_comp);
+        neumaier_step(&mut ar_s_sum, &mut ar_s_comp, c.ar_s_sum + c.ar_s_comp);
+        ar_neg += c.ar_neg;
+        neumaier_step(
+            &mut am_raw_sum,
+            &mut am_raw_comp,
+            c.am_raw_sum + c.am_raw_comp,
+        );
+        am_zero += c.am_zero;
+    }
+
+    let t_ret = all_returns.len();
+    let n_pairs = t_ret - 1;
+    let roll_autocov = match config.roll.cov_mode {
+        RollCovMode::SamplePair => {
+            let mean1 = sum_unrolled4_compensated(&all_returns[1..]) / (n_pairs as f64);
+            let mean0 = sum_unrolled4_compensated(&all_returns[..n_pairs]) / (n_pairs as f64);
+            dot_shifted_unrolled4_compensated(
+                &all_returns[1..],
+                mean1,
+                &all_returns[..n_pairs],
+                mean0,
+            ) / ((n_pairs - 1) as f64)
+        }
+        RollCovMode::BiasedAutocov => {
+            let mean = sum_unrolled4_compensated(&all_returns) / (t_ret as f64);
+            dot_shifted_unrolled4_compensated(
+                &all_returns[1..],
+                mean,
+                &all_returns[..n_pairs],
+                mean,
+            ) / (t_ret as f64)
+        }
+    };
+    let roll_spread = if roll_autocov < 0.0 {
+        2.0 * (-roll_autocov).sqrt()
+    } else {
+        0.0
+    };
+    let roll_harris_signed = if roll_autocov < 0.0 {
+        2.0 * (-roll_autocov).sqrt()
+    } else if roll_autocov > 0.0 {
+        -2.0 * roll_autocov.sqrt()
+    } else {
+        0.0
+    };
+
+    let nf = n_pairs_total as f64;
+    let ar_mean_var = (ar_v_sum + ar_v_comp) / nf;
+
+    let (amihud_illiq, amihud_raw, amihud_median, amihud_valid_days) = if volumes.is_some() {
+        let valid = amihud_scratch.len();
+        if valid > 0 {
+            let raw = (am_raw_sum + am_raw_comp) / (valid as f64);
+            let scaled = config.amihud.scale * raw;
+            let mid = valid / 2;
+            let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+            let (_, hi_ref, _) = amihud_scratch.select_nth_unstable_by(mid, cmp);
+            let hi = *hi_ref;
+            let med = if valid % 2 == 1 {
+                hi
+            } else {
+                let lo = amihud_scratch[..mid]
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                0.5 * (lo + hi)
+            };
+            (Some(scaled), Some(raw), Some(med), valid)
+        } else {
+            (None, None, None, 0)
+        }
+    } else {
+        (None, None, None, 0)
+    };
+
+    Ok(AssetLiquidityScalars {
+        n_days: n,
+        roll_spread,
+        roll_harris_signed,
+        roll_autocov,
+        corwin_schultz_spread: (cs_trunc_sum + cs_trunc_comp) / nf,
+        corwin_schultz_untruncated: (cs_raw_sum + cs_raw_comp) / nf,
+        corwin_schultz_vol: (cs_vol_sum + cs_vol_comp) / nf,
+        corwin_schultz_frac_neg: (cs_neg as f64) / nf,
+        abdi_ranaldo_two_day: (ar_s_sum + ar_s_comp) / nf,
+        abdi_ranaldo_pooled: ar_mean_var.max(0.0).sqrt(),
+        abdi_ranaldo_mean_var_proxy: ar_mean_var,
+        abdi_ranaldo_frac_neg: (ar_neg as f64) / nf,
+        amihud_illiq,
+        amihud_raw,
+        amihud_median,
+        amihud_valid_days,
+        amihud_zero_volume_days: am_zero,
+    })
+}
+
+/// Estimates scalar summaries of Roll, Corwin-Schultz, Abdi-Ranaldo, and optional Amihud
+/// directly over contiguous flat SoA panel arrays with zero per-asset daily vector allocations
+/// and dynamic `std::thread::scope` work stealing.
+pub fn estimate_panel_liquidity_soa(
+    highs: &[f64],
+    lows: &[f64],
+    closes: &[f64],
+    volumes: Option<&[f64]>,
+    ranges: &[(usize, usize)],
+    config: &PanelLiquidityConfig,
+) -> Result<Vec<AssetLiquidityScalars>> {
+    if ranges.is_empty() {
+        return Err(MicrostructError::InsufficientObservations {
+            required: 1,
+            actual: 0,
+            context: "liquidity::estimate_panel_liquidity_soa",
+        });
+    }
+    let n_assets = ranges.len();
+    let n_threads = if config.num_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+    } else {
+        config.num_threads
+    }
+    .min(n_assets)
+    .max(1);
+
+    if n_threads == 1 || n_assets < 4 {
+        let mut ws = LiquidityWorkspace::new();
+        let mut out = Vec::with_capacity(n_assets);
+        for &(s, e) in ranges {
+            let v_slice = volumes.map(|vs| &vs[s..e]);
+            out.push(estimate_asset_liquidity_scalars_with_ws(
+                &highs[s..e],
+                &lows[s..e],
+                &closes[s..e],
+                v_slice,
+                config,
+                &mut ws,
+            )?);
+        }
+        return Ok(out);
+    }
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let next_ref = &next_idx;
+    let parts: Vec<Result<Vec<(usize, AssetLiquidityScalars)>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            handles.push(
+                scope.spawn(move || -> Result<Vec<(usize, AssetLiquidityScalars)>> {
+                    let mut ws = LiquidityWorkspace::new();
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n_assets {
+                            break;
+                        }
+                        let (s, e) = ranges[i];
+                        let v_slice = volumes.map(|vs| &vs[s..e]);
+                        local.push((
+                            i,
+                            estimate_asset_liquidity_scalars_with_ws(
+                                &highs[s..e],
+                                &lows[s..e],
+                                &closes[s..e],
+                                v_slice,
+                                config,
+                                &mut ws,
+                            )?,
+                        ));
+                    }
+                    Ok(local)
+                }),
+            );
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(res) => res,
+                Err(_) => Err(MicrostructError::NumericalInstability {
+                    context: "liquidity::estimate_panel_liquidity_soa",
+                    detail: "worker thread terminated unexpectedly".to_string(),
+                }),
+            })
+            .collect()
+    });
+
+    let mut slots: Vec<Option<AssetLiquidityScalars>> = vec![None; n_assets];
+    for part in parts {
+        for (i, s) in part? {
+            slots[i] = Some(s);
+        }
+    }
+    Ok(slots.into_iter().flatten().collect())
 }
 
 /// Estimates all four liquidity measures for a single asset's daily OHLCV series.

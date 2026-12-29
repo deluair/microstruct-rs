@@ -305,6 +305,8 @@ def main() -> None:
             "threads": int(rust_out["threads"]),
             "rust_io_ms": r_io,
             "rust_median_warm_ms": r_warm,
+            "rust_scale_ms_median": float(rust_out.get("scale_ms_median", r_warm)),
+            "rust_threads_scaling": rust_out.get("threads_scaling"),
             "rust_median_e2e_ms": r_e2e,
             "python_io_ms": p_io,
             "python_median_compute_ms": p_comp,

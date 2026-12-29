@@ -218,16 +218,6 @@ fn validate_days(days: &[BuySellDay], context: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn stirling_minus_fact_soa(buys: &[f64], sells: &[f64]) -> Result<f64> {
-    let mut sum = 0.0;
-    let mut comp = 0.0;
-    for (&b, &s) in buys.iter().zip(sells.iter()) {
-        let term = stirling_minus_ln_gamma_p1(b)? + stirling_minus_ln_gamma_p1(s)?;
-        neumaier_add(&mut sum, &mut comp, term);
-    }
-    Ok(sum + comp)
-}
-
 #[inline]
 fn neumaier_add(sum: &mut f64, comp: &mut f64, x: f64) {
     let s = *sum;
@@ -240,16 +230,32 @@ fn neumaier_add(sum: &mut f64, comp: &mut f64, x: f64) {
     *sum = t;
 }
 
-/// Fused overflow-safe 3-term log-sum-exp and normalized posterior responsibilities using only
-/// two `exp()` evaluations instead of five.
+const EXP_SKIP_THRESH: f64 = -45.0; // exp(-45) ~= 2.86e-20 (< 1e-16 even against 1e4 counts)
+
+#[inline]
+fn exp_skip_negligible(d: f64) -> f64 {
+    if d < EXP_SKIP_THRESH {
+        0.0
+    } else {
+        d.exp()
+    }
+}
+
+/// Fused overflow-safe 3-term log-sum-exp and normalized posterior responsibilities using at most
+/// two `exp()` evaluations (and skipping negligible tails `< -45` where `exp(d) < 3e-20`).
 #[inline]
 fn lse3_and_resp(a0: f64, a1: f64, a2: f64) -> (f64, f64, f64, f64) {
     if a0 >= a1 && a0 >= a2 {
         if !a0.is_finite() {
             return (a0, 0.0, 0.0, 0.0);
         }
-        let e1 = (a1 - a0).exp();
-        let e2 = (a2 - a0).exp();
+        let d1 = a1 - a0;
+        let d2 = a2 - a0;
+        if d1 < EXP_SKIP_THRESH && d2 < EXP_SKIP_THRESH {
+            return (a0, 1.0, 0.0, 0.0);
+        }
+        let e1 = exp_skip_negligible(d1);
+        let e2 = exp_skip_negligible(d2);
         let other = e1 + e2;
         let inv = 1.0 / (1.0 + other);
         (a0 + other.ln_1p(), inv, e1 * inv, e2 * inv)
@@ -257,8 +263,13 @@ fn lse3_and_resp(a0: f64, a1: f64, a2: f64) -> (f64, f64, f64, f64) {
         if !a1.is_finite() {
             return (a1, 0.0, 0.0, 0.0);
         }
-        let e0 = (a0 - a1).exp();
-        let e2 = (a2 - a1).exp();
+        let d0 = a0 - a1;
+        let d2 = a2 - a1;
+        if d0 < EXP_SKIP_THRESH && d2 < EXP_SKIP_THRESH {
+            return (a1, 0.0, 1.0, 0.0);
+        }
+        let e0 = exp_skip_negligible(d0);
+        let e2 = exp_skip_negligible(d2);
         let other = e0 + e2;
         let inv = 1.0 / (1.0 + other);
         (a1 + other.ln_1p(), e0 * inv, inv, e2 * inv)
@@ -266,11 +277,54 @@ fn lse3_and_resp(a0: f64, a1: f64, a2: f64) -> (f64, f64, f64, f64) {
         if !a2.is_finite() {
             return (a2, 0.0, 0.0, 0.0);
         }
-        let e0 = (a0 - a2).exp();
-        let e1 = (a1 - a2).exp();
+        let d0 = a0 - a2;
+        let d1 = a1 - a2;
+        if d0 < EXP_SKIP_THRESH && d1 < EXP_SKIP_THRESH {
+            return (a2, 0.0, 0.0, 1.0);
+        }
+        let e0 = exp_skip_negligible(d0);
+        let e1 = exp_skip_negligible(d1);
         let other = e0 + e1;
         let inv = 1.0 / (1.0 + other);
         (a2 + other.ln_1p(), e0 * inv, e1 * inv, inv)
+    }
+}
+
+/// Specialized `lse(0, x, y)` returning `(lse_val, r1, r2)` for the shifted PIN mixture
+/// after factoring out `ln(1 - alpha) - b * phi_b - s * phi_s`.
+#[inline]
+fn lse0_and_resp(x: f64, y: f64) -> (f64, f64, f64) {
+    if x <= 0.0 && y <= 0.0 {
+        if x < EXP_SKIP_THRESH && y < EXP_SKIP_THRESH {
+            return (0.0, 0.0, 0.0);
+        }
+        let e1 = exp_skip_negligible(x);
+        let e2 = exp_skip_negligible(y);
+        let other = e1 + e2;
+        let inv = 1.0 / (1.0 + other);
+        (other.ln_1p(), e1 * inv, e2 * inv)
+    } else if x >= y {
+        let d0 = -x;
+        let d2 = y - x;
+        if d0 < EXP_SKIP_THRESH && d2 < EXP_SKIP_THRESH {
+            return (x, 1.0, 0.0);
+        }
+        let e0 = exp_skip_negligible(d0);
+        let e2 = exp_skip_negligible(d2);
+        let other = e0 + e2;
+        let inv = 1.0 / (1.0 + other);
+        (x + other.ln_1p(), inv, e2 * inv)
+    } else {
+        let d0 = -y;
+        let d1 = x - y;
+        if d0 < EXP_SKIP_THRESH && d1 < EXP_SKIP_THRESH {
+            return (y, 0.0, 1.0);
+        }
+        let e0 = exp_skip_negligible(d0);
+        let e1 = exp_skip_negligible(d1);
+        let other = e0 + e1;
+        let inv = 1.0 / (1.0 + other);
+        (y + other.ln_1p(), e1 * inv, inv)
     }
 }
 
@@ -345,16 +399,10 @@ fn u_to_params(u: &[f64], variant: PinModelVariant) -> PinParams {
 
 /// Zero-allocation evaluation of Poisson-deviance-centered negative kernel log-likelihood and
 /// exact analytical gradient in unconstrained `u`-space over contiguous SoA slices with
-/// 4x-unrolled 256-day block accumulation and fused 2-exp log-sum-exp.
-///
-/// Subtracting the constant baseline `sum_t [B_t ln(B_t) - B_t + S_t ln(S_t) - S_t]` removes
-/// the `O(10^7)` magnitude offset in high-volume equities, restoring ~4 extra decimal digits of
-/// IEEE-754 `f64` resolution inside BFGS line searches without altering derivatives or optima.
+/// 2-exp LSE (zero `a0`-factoring cancellation on 100k+ counts) and hoisted gradient accumulators
+/// (5 accumulators instead of 6, eliminating `r0` and per-day constant multiplications).
 fn neg_centered_ll_and_grad_u_in_place(
-    buys: &[f64],
-    sells: &[f64],
-    ln_buys: &[f64],
-    ln_sells: &[f64],
+    soa: PinSoa<'_>,
     u: &[f64],
     variant: PinModelVariant,
     grad_out: &mut [f64],
@@ -377,57 +425,69 @@ fn neg_centered_ll_and_grad_u_in_place(
     let alpha = sigmoid(u[0]);
     let delta = sigmoid(u[1]);
     let one_m_delta = sigmoid(-u[1]);
-    let ln_a = log_sigmoid(u[0]);
     let ln_1m_a = log_sigmoid(-u[0]);
     let ln_d = log_sigmoid(u[1]);
     let ln_1m_d = log_sigmoid(-u[1]);
 
     let mu = u[2].exp();
-    let eps_b = u[3].exp();
-    let eps_s = match variant {
-        PinModelVariant::AsymmetricUninformed => u[4].exp(),
-        PinModelVariant::SymmetricUninformed => eps_b,
+    let ln_eps_b = u[3];
+    let eps_b = ln_eps_b.exp();
+    let (ln_eps_s, eps_s) = match variant {
+        PinModelVariant::AsymmetricUninformed => (u[4], u[4].exp()),
+        PinModelVariant::SymmetricUninformed => (ln_eps_b, eps_b),
     };
 
     let phi_b = (mu / eps_b).ln_1p();
     let phi_s = (mu / eps_s).ln_1p();
     let mu_eb = mu + eps_b;
     let mu_es = mu + eps_s;
-    let ln_mu_eb = mu_eb.ln();
-    let ln_mu_es = mu_es.ln();
     let frac_mu_eb = mu / mu_eb;
     let frac_mu_es = mu / mu_es;
-    let frac_eb = eps_b / mu_eb;
-    let frac_es = eps_s / mu_es;
-    let c1 = ln_a + ln_d - mu;
-    let c2 = ln_a + ln_1m_d - mu;
+    // After factoring out ln(1 - alpha) - b * phi_b - s * phi_s from all 3 states:
+    //   a0' = 0, a1' = u[0] + ln_d - mu + s * phi_s, a2' = u[0] + ln_1m_d - mu + b * phi_b.
+    // Note: ln(mu + eps_b) - phi_b == ln(eps_b) == u[3], and similarly for eps_s.
+    let d10 = u[0] + ln_d - mu;
+    let d20 = u[0] + ln_1m_d - mu;
 
     const BLOCK: usize = 256;
     let mut ll_sum = 0.0;
     let mut ll_comp = 0.0;
-    let mut g1_sum = 0.0;
-    let mut g1_comp = 0.0;
-    let mut g2_sum = 0.0;
-    let mut g2_comp = 0.0;
-    let mut g3_sum = 0.0;
-    let mut g3_comp = 0.0;
-    let mut g4_sum = 0.0;
-    let mut g4_comp = 0.0;
-    let mut g5_sum = 0.0;
-    let mut g5_comp = 0.0;
+    let mut r1_sum = 0.0;
+    let mut r1_comp = 0.0;
+    let mut r2_sum = 0.0;
+    let mut r2_comp = 0.0;
+    let mut tb_sum = 0.0;
+    let mut tb_comp = 0.0;
+    let mut ts_sum = 0.0;
+    let mut ts_comp = 0.0;
 
-    for (((bb, sb), lbb), lsb) in buys
+    for (((bb, sb), lbb), lsb) in soa
+        .buys
         .chunks(BLOCK)
-        .zip(sells.chunks(BLOCK))
-        .zip(ln_buys.chunks(BLOCK))
-        .zip(ln_sells.chunks(BLOCK))
+        .zip(soa.sells.chunks(BLOCK))
+        .zip(soa.ln_buys.chunks(BLOCK))
+        .zip(soa.ln_sells.chunks(BLOCK))
     {
-        let mut bll = [0.0; 4];
-        let mut bg1 = [0.0; 4];
-        let mut bg2 = [0.0; 4];
-        let mut bg3 = [0.0; 4];
-        let mut bg4 = [0.0; 4];
-        let mut bg5 = [0.0; 4];
+        let mut bll0 = 0.0;
+        let mut bll1 = 0.0;
+        let mut bll2 = 0.0;
+        let mut bll3 = 0.0;
+        let mut br1_0 = 0.0;
+        let mut br1_1 = 0.0;
+        let mut br1_2 = 0.0;
+        let mut br1_3 = 0.0;
+        let mut br2_0 = 0.0;
+        let mut br2_1 = 0.0;
+        let mut br2_2 = 0.0;
+        let mut br2_3 = 0.0;
+        let mut btb_0 = 0.0;
+        let mut btb_1 = 0.0;
+        let mut btb_2 = 0.0;
+        let mut btb_3 = 0.0;
+        let mut bts_0 = 0.0;
+        let mut bts_1 = 0.0;
+        let mut bts_2 = 0.0;
+        let mut bts_3 = 0.0;
 
         let bc = bb.chunks_exact(4);
         let br = bc.remainder();
@@ -439,76 +499,97 @@ fn neg_centered_ll_and_grad_u_in_place(
         let lsr = lsc.remainder();
 
         for (((b4, s4), lb4), ls4) in bc.zip(sc).zip(lbc).zip(lsc) {
-            for lane in 0..4 {
-                let b = b4[lane];
-                let s = s4[lane];
-                let lb = lb4[lane];
-                let ls = ls4[lane];
-                let bp = b * phi_b;
-                let sp = s * phi_s;
-                let a0 = ln_1m_a - bp - sp;
-                let a1 = c1 - bp;
-                let a2 = c2 - sp;
-                let (lse, r0, r1, r2) = lse3_and_resp(a0, a1, a2);
+            let b0 = b4[0];
+            let s0 = s4[0];
+            let (lse0, r10, r20) = lse0_and_resp(d10 + s0 * phi_s, d20 + b0 * phi_b);
+            bll0 += (b0 * (ln_eps_b - lb4[0]) + (b0 - eps_b))
+                + (s0 * (ln_eps_s - ls4[0]) + (s0 - eps_s))
+                + lse0;
+            br1_0 += r10;
+            br2_0 += r20;
+            btb_0 += r20 * b0;
+            bts_0 += r10 * s0;
 
-                let tb = b * (ln_mu_eb - lb) + (b - eps_b);
-                let ts = s * (ln_mu_es - ls) + (s - eps_s);
-                bll[lane] += (tb + ts) + lse;
-                bg1[lane] += (r1 + r2) - alpha;
-                bg2[lane] += one_m_delta * r1 - delta * r2;
-                bg3[lane] += r1 * (frac_mu_es * s - mu) + r2 * (frac_mu_eb * b - mu);
-                bg4[lane] += (r0 + r1) * (b - eps_b) + r2 * (frac_eb * b - eps_b);
-                bg5[lane] += (r0 + r2) * (s - eps_s) + r1 * (frac_es * s - eps_s);
-            }
+            let b1 = b4[1];
+            let s1 = s4[1];
+            let (lse1, r11, r21) = lse0_and_resp(d10 + s1 * phi_s, d20 + b1 * phi_b);
+            bll1 += (b1 * (ln_eps_b - lb4[1]) + (b1 - eps_b))
+                + (s1 * (ln_eps_s - ls4[1]) + (s1 - eps_s))
+                + lse1;
+            br1_1 += r11;
+            br2_1 += r21;
+            btb_1 += r21 * b1;
+            bts_1 += r11 * s1;
+
+            let b2 = b4[2];
+            let s2 = s4[2];
+            let (lse2, r12, r22) = lse0_and_resp(d10 + s2 * phi_s, d20 + b2 * phi_b);
+            bll2 += (b2 * (ln_eps_b - lb4[2]) + (b2 - eps_b))
+                + (s2 * (ln_eps_s - ls4[2]) + (s2 - eps_s))
+                + lse2;
+            br1_2 += r12;
+            br2_2 += r22;
+            btb_2 += r22 * b2;
+            bts_2 += r12 * s2;
+
+            let b3 = b4[3];
+            let s3 = s4[3];
+            let (lse3, r13, r23) = lse0_and_resp(d10 + s3 * phi_s, d20 + b3 * phi_b);
+            bll3 += (b3 * (ln_eps_b - lb4[3]) + (b3 - eps_b))
+                + (s3 * (ln_eps_s - ls4[3]) + (s3 - eps_s))
+                + lse3;
+            br1_3 += r13;
+            br2_3 += r23;
+            btb_3 += r23 * b3;
+            bts_3 += r13 * s3;
         }
 
-        let mut rem_ll = (bll[0] + bll[1]) + (bll[2] + bll[3]);
-        let mut rem_g1 = (bg1[0] + bg1[1]) + (bg1[2] + bg1[3]);
-        let mut rem_g2 = (bg2[0] + bg2[1]) + (bg2[2] + bg2[3]);
-        let mut rem_g3 = (bg3[0] + bg3[1]) + (bg3[2] + bg3[3]);
-        let mut rem_g4 = (bg4[0] + bg4[1]) + (bg4[2] + bg4[3]);
-        let mut rem_g5 = (bg5[0] + bg5[1]) + (bg5[2] + bg5[3]);
+        let mut rem_ll = (bll0 + bll1) + (bll2 + bll3);
+        let mut rem_r1 = (br1_0 + br1_1) + (br1_2 + br1_3);
+        let mut rem_r2 = (br2_0 + br2_1) + (br2_2 + br2_3);
+        let mut rem_tb = (btb_0 + btb_1) + (btb_2 + btb_3);
+        let mut rem_ts = (bts_0 + bts_1) + (bts_2 + bts_3);
 
         for (((&b, &s), &lb), &ls) in br.iter().zip(sr.iter()).zip(lbr.iter()).zip(lsr.iter()) {
-            let bp = b * phi_b;
-            let sp = s * phi_s;
-            let a0 = ln_1m_a - bp - sp;
-            let a1 = c1 - bp;
-            let a2 = c2 - sp;
-            let (lse, r0, r1, r2) = lse3_and_resp(a0, a1, a2);
-
-            let tb = b * (ln_mu_eb - lb) + (b - eps_b);
-            let ts = s * (ln_mu_es - ls) + (s - eps_s);
-            rem_ll += (tb + ts) + lse;
-            rem_g1 += (r1 + r2) - alpha;
-            rem_g2 += one_m_delta * r1 - delta * r2;
-            rem_g3 += r1 * (frac_mu_es * s - mu) + r2 * (frac_mu_eb * b - mu);
-            rem_g4 += (r0 + r1) * (b - eps_b) + r2 * (frac_eb * b - eps_b);
-            rem_g5 += (r0 + r2) * (s - eps_s) + r1 * (frac_es * s - eps_s);
+            let (lse, r1, r2) = lse0_and_resp(d10 + s * phi_s, d20 + b * phi_b);
+            rem_ll +=
+                (b * (ln_eps_b - lb) + (b - eps_b)) + (s * (ln_eps_s - ls) + (s - eps_s)) + lse;
+            rem_r1 += r1;
+            rem_r2 += r2;
+            rem_tb += r2 * b;
+            rem_ts += r1 * s;
         }
 
         neumaier_add(&mut ll_sum, &mut ll_comp, rem_ll);
-        neumaier_add(&mut g1_sum, &mut g1_comp, rem_g1);
-        neumaier_add(&mut g2_sum, &mut g2_comp, rem_g2);
-        neumaier_add(&mut g3_sum, &mut g3_comp, rem_g3);
-        neumaier_add(&mut g4_sum, &mut g4_comp, rem_g4);
-        neumaier_add(&mut g5_sum, &mut g5_comp, rem_g5);
+        neumaier_add(&mut r1_sum, &mut r1_comp, rem_r1);
+        neumaier_add(&mut r2_sum, &mut r2_comp, rem_r2);
+        neumaier_add(&mut tb_sum, &mut tb_comp, rem_tb);
+        neumaier_add(&mut ts_sum, &mut ts_comp, rem_ts);
     }
 
-    let neg_ll = -(ll_sum + ll_comp);
-    grad_out[0] = -(g1_sum + g1_comp);
-    grad_out[1] = -(g2_sum + g2_comp);
-    grad_out[2] = -(g3_sum + g3_comp);
+    let t_f = soa.buys.len() as f64;
+    let ll = (ll_sum + ll_comp) + t_f * ln_1m_a;
+    let r1_tot = r1_sum + r1_comp;
+    let r2_tot = r2_sum + r2_comp;
+    let r12_tot = r1_tot + r2_tot;
+    let q_b = frac_mu_eb * (tb_sum + tb_comp);
+    let q_s = frac_mu_es * (ts_sum + ts_comp);
+    let g4 = (soa.sum_b - t_f * eps_b) - q_b;
+    let g5 = (soa.sum_s - t_f * eps_s) - q_s;
+
+    grad_out[0] = -(r12_tot - t_f * alpha);
+    grad_out[1] = -(one_m_delta * r1_tot - delta * r2_tot);
+    grad_out[2] = -((q_b + q_s) - r12_tot * mu);
     match variant {
         PinModelVariant::AsymmetricUninformed => {
-            grad_out[3] = -(g4_sum + g4_comp);
-            grad_out[4] = -(g5_sum + g5_comp);
+            grad_out[3] = -g4;
+            grad_out[4] = -g5;
         }
         PinModelVariant::SymmetricUninformed => {
-            grad_out[3] = -((g4_sum + g4_comp) + (g5_sum + g5_comp));
+            grad_out[3] = -(g4 + g5);
         }
     }
-    Ok(neg_ll)
+    Ok(-ll)
 }
 
 /// Evaluates log-likelihood, analytical gradient, and daily posterior state responsibilities.
@@ -622,11 +703,9 @@ pub fn pin_log_likelihood(days: &[BuySellDay], params: &PinParams) -> Result<f64
     Ok(pin_log_likelihood_and_grad(days, params)?.log_likelihood)
 }
 
-/// Evaluates the exact `5 x 5` observed Hessian `nabla^2_theta ell(theta)` via Louis's identity.
-pub fn pin_observed_hessian(days: &[BuySellDay], params: &PinParams) -> Result<Matrix> {
-    validate_days(days, "pin::pin_observed_hessian")?;
-    params.validate()?;
-
+/// Evaluates the exact `5 x 5` observed Hessian `nabla^2_theta ell(theta)` via Louis's identity
+/// over contiguous SoA slices without heap allocations or Stirling factorial evaluations.
+fn pin_observed_hessian_soa(buys: &[f64], sells: &[f64], params: &PinParams) -> Result<Matrix> {
     let alpha = params.alpha;
     let delta = params.delta;
     let mu = params.mu;
@@ -640,7 +719,12 @@ pub fn pin_observed_hessian(days: &[BuySellDay], params: &PinParams) -> Result<M
         });
     }
 
-    let eval = pin_log_likelihood_and_grad(days, params)?;
+    let ln_a = alpha.ln();
+    let ln_1ma = (-alpha).ln_1p();
+    let ln_d = delta.ln();
+    let ln_1md = (-delta).ln_1p();
+    let phi_b = (mu / eps_b).ln_1p();
+    let phi_s = (mu / eps_s).ln_1p();
     let mu_eb = mu + eps_b;
     let mu_es = mu + eps_s;
     let inv_a = 1.0 / alpha;
@@ -659,12 +743,20 @@ pub fn pin_observed_hessian(days: &[BuySellDay], params: &PinParams) -> Result<M
 
     let mut h = [0.0; 25];
 
-    for (d, resp) in days.iter().zip(eval.responsibilities.iter()) {
-        let b = d.buys;
-        let s = d.sells;
-        let [r0, r1, r2] = *resp;
+    for (&b, &s) in buys.iter().zip(sells.iter()) {
+        let bp = b * phi_b;
+        let sp = s * phi_s;
+        let a0 = ln_1ma - bp - sp;
+        let a1 = ln_a + ln_d - mu - bp;
+        let a2 = ln_a + ln_1md - mu - sp;
+        let (lse, r0, r1, r2) = lse3_and_resp(a0, a1, a2);
+        if !lse.is_finite() {
+            return Err(MicrostructError::NumericalInstability {
+                context: "pin::pin_observed_hessian",
+                detail: "all mixture log-weights are -Inf".to_string(),
+            });
+        }
 
-        // 1. Expected complete-data Hessian sum_k gamma_{t,k} * nabla^2 q_{t,k}.
         h[0] += -r0 * inv_1ma2 - (r1 + r2) * inv_a2;
         h[6] += -r1 * inv_d2 - r2 * inv_1md2;
 
@@ -681,7 +773,6 @@ pub fn pin_observed_hessian(days: &[BuySellDay], params: &PinParams) -> Result<M
         h[18] += -(r0 + r1) * b * inv_eb2 - r2 * b * inv_mueb2;
         h[24] += -(r0 + r2) * s * inv_es2 - r1 * s * inv_mues2;
 
-        // 2. Missing-information covariance: sum_k gamma_{t,k} (g_{t,k} - g_bar)(g_{t,k} - g_bar)^T.
         let b_eb = b / eps_b - 1.0;
         let s_es = s / eps_s - 1.0;
         let b_mueb = b / mu_eb - 1.0;
@@ -696,24 +787,26 @@ pub fn pin_observed_hessian(days: &[BuySellDay], params: &PinParams) -> Result<M
             g_bar[i] = r0 * g0[i] + r1 * g1[i] + r2 * g2[i];
         }
 
-        let gs = [(r0, g0), (r1, g1), (r2, g2)];
-        for &(rk, gk) in &gs {
+        for &(rk, gk) in &[(r0, g0), (r1, g1), (r2, g2)] {
             if rk == 0.0 {
                 continue;
             }
-            let mut diff = [0.0; 5];
+            let diff = [
+                gk[0] - g_bar[0],
+                gk[1] - g_bar[1],
+                gk[2] - g_bar[2],
+                gk[3] - g_bar[3],
+                gk[4] - g_bar[4],
+            ];
             for i in 0..5 {
-                diff[i] = gk[i] - g_bar[i];
-            }
-            for i in 0..5 {
+                let rd = rk * diff[i];
                 for j in 0..5 {
-                    h[i * 5 + j] += rk * diff[i] * diff[j];
+                    h[i * 5 + j] += rd * diff[j];
                 }
             }
         }
     }
 
-    // Symmetrize exactly.
     for i in 0..5 {
         for j in (i + 1)..5 {
             let avg = 0.5 * (h[i * 5 + j] + h[j * 5 + i]);
@@ -723,6 +816,19 @@ pub fn pin_observed_hessian(days: &[BuySellDay], params: &PinParams) -> Result<M
     }
 
     Matrix::from_row_major(5, 5, h.to_vec())
+}
+
+/// Evaluates the exact `5 x 5` observed Hessian `nabla^2_theta ell(theta)` via Louis's identity.
+pub fn pin_observed_hessian(days: &[BuySellDay], params: &PinParams) -> Result<Matrix> {
+    validate_days(days, "pin::pin_observed_hessian")?;
+    params.validate()?;
+    let mut buys = Vec::with_capacity(days.len());
+    let mut sells = Vec::with_capacity(days.len());
+    for d in days {
+        buys.push(d.buys);
+        sells.push(d.sells);
+    }
+    pin_observed_hessian_soa(&buys, &sells, params)
 }
 
 fn yan_zhang_grid_from_soa(
@@ -831,6 +937,8 @@ struct PinSoa<'a> {
     sells: &'a [f64],
     ln_buys: &'a [f64],
     ln_sells: &'a [f64],
+    sum_b: f64,
+    sum_s: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -852,15 +960,7 @@ fn run_single_start_soa(
     let dim = params_to_u_buf(start, variant, &mut u0_buf);
     let (f_val, _grad_inf, iterations, converged) =
         bfgs_minimize_in_place(&u0_buf[..dim], bfgs_cfg, ws, |u, g_out| {
-            neg_centered_ll_and_grad_u_in_place(
-                soa.buys,
-                soa.sells,
-                soa.ln_buys,
-                soa.ln_sells,
-                u,
-                variant,
-                g_out,
-            )
+            neg_centered_ll_and_grad_u_in_place(soa, u, variant, g_out)
         })
         .ok()?;
     if !f_val.is_finite() {
@@ -1125,14 +1225,7 @@ fn pin_neg_hessian_u_soa(
 /// Damped Newton polish on the winning interior solution using the exact analytical Hessian in
 /// unconstrained `u`-space. Eliminates early BFGS line-search stalls caused by floating-point
 /// cancellation in `f(u + alpha*p) - f(u)` when `cond(H) ~ 10^4 - 10^6`.
-fn newton_polish_winner_soa(
-    buys: &[f64],
-    sells: &[f64],
-    ln_buys: &[f64],
-    ln_sells: &[f64],
-    winner: &mut StartOutcome,
-    variant: PinModelVariant,
-) {
+fn newton_polish_winner_soa(soa: PinSoa<'_>, winner: &mut StartOutcome, variant: PinModelVariant) {
     let p0 = winner.params;
     if p0.alpha <= 1e-8
         || p0.alpha >= 1.0 - 1e-8
@@ -1146,18 +1239,11 @@ fn newton_polish_winner_soa(
     let mut u = [0.0_f64; 5];
     let dim = params_to_u_buf(&p0, variant, &mut u);
     let mut g = [0.0_f64; 5];
-    let mut f_val = match neg_centered_ll_and_grad_u_in_place(
-        buys,
-        sells,
-        ln_buys,
-        ln_sells,
-        &u[..dim],
-        variant,
-        &mut g[..dim],
-    ) {
-        Ok(v) if v.is_finite() => v,
-        _ => return,
-    };
+    let mut f_val =
+        match neg_centered_ll_and_grad_u_in_place(soa, &u[..dim], variant, &mut g[..dim]) {
+            Ok(v) if v.is_finite() => v,
+            _ => return,
+        };
 
     let mut g_norm = g[..dim].iter().map(|v| v * v).sum::<f64>().sqrt();
     let mut h_buf = [0.0_f64; 25];
@@ -1174,7 +1260,7 @@ fn newton_polish_winner_soa(
         if g_inf <= 1e-11 || !g_inf.is_finite() {
             break;
         }
-        if pin_neg_hessian_u_soa(buys, sells, &u[..dim], variant, &mut h_buf).is_none() {
+        if pin_neg_hessian_u_soa(soa.buys, soa.sells, &u[..dim], variant, &mut h_buf).is_none() {
             break;
         }
         for i in 0..dim {
@@ -1202,15 +1288,9 @@ fn newton_polish_winner_soa(
             for i in 0..dim {
                 u_try[i] = u[i] + alpha_ls * step[i];
             }
-            if let Ok(f_try) = neg_centered_ll_and_grad_u_in_place(
-                buys,
-                sells,
-                ln_buys,
-                ln_sells,
-                &u_try[..dim],
-                variant,
-                &mut g_try[..dim],
-            ) {
+            if let Ok(f_try) =
+                neg_centered_ll_and_grad_u_in_place(soa, &u_try[..dim], variant, &mut g_try[..dim])
+            {
                 let g_try_norm = g_try[..dim].iter().map(|v| v * v).sum::<f64>().sqrt();
                 let improved_f = f_try < f_val - 1e-12 * f_scale;
                 let improved_g = g_try_norm < g_norm && f_try <= f_val + 1e-11 * f_scale;
@@ -1344,19 +1424,73 @@ fn compute_pin_standard_errors(
     }
 }
 
-fn stirling_baseline_soa(buys: &[f64], sells: &[f64], ln_buys: &[f64], ln_sells: &[f64]) -> f64 {
-    let mut sum = 0.0;
-    let mut comp = 0.0;
-    for (((&b, &s), &lb), &ls) in buys
+fn exact_pin_log_likelihoods_soa(soa: PinSoa<'_>, params: &PinParams) -> Result<(f64, f64)> {
+    let alpha = params.alpha;
+    let delta = params.delta;
+    let mu = params.mu;
+    let eps_b = params.eps_b;
+    let eps_s = params.eps_s;
+
+    let ln_a = if alpha > 0.0 {
+        alpha.ln()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let ln_1m_a = if alpha < 1.0 {
+        (-alpha).ln_1p()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let ln_d = if delta > 0.0 {
+        delta.ln()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let ln_1m_d = if delta < 1.0 {
+        (-delta).ln_1p()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let phi_b = (mu / eps_b).ln_1p();
+    let phi_s = (mu / eps_s).ln_1p();
+    let mu_eb = mu + eps_b;
+    let mu_es = mu + eps_s;
+    let ln_mu_eb = mu_eb.ln();
+    let ln_mu_es = mu_es.ln();
+    let const_neg_eps = -eps_b - eps_s;
+
+    let mut k_sum = 0.0;
+    let mut k_comp = 0.0;
+    let mut f_sum = 0.0;
+    let mut f_comp = 0.0;
+
+    for (((&b, &s), &lb), &ls) in soa
+        .buys
         .iter()
-        .zip(sells.iter())
-        .zip(ln_buys.iter())
-        .zip(ln_sells.iter())
+        .zip(soa.sells.iter())
+        .zip(soa.ln_buys.iter())
+        .zip(soa.ln_sells.iter())
     {
-        let term = (b * lb - b) + (s * ls - s);
-        neumaier_add(&mut sum, &mut comp, term);
+        let e1 = -mu - b * phi_b;
+        let e2 = -mu - s * phi_s;
+        let e3 = -b * phi_b - s * phi_s;
+        let a0 = ln_1m_a + e3;
+        let a1 = ln_a + ln_d + e1;
+        let a2 = ln_a + ln_1m_d + e2;
+        let (lse, _, _, _) = lse3_and_resp(a0, a1, a2);
+        if !lse.is_finite() {
+            return Err(MicrostructError::NumericalInstability {
+                context: "pin::exact_pin_log_likelihoods_soa",
+                detail: "all mixture log-weights are -Inf".to_string(),
+            });
+        }
+        let kt = const_neg_eps + b * ln_mu_eb + s * ln_mu_es + lse;
+        let tb = b * (ln_mu_eb - lb) + (b - eps_b) + stirling_minus_ln_gamma_p1(b)?;
+        let ts = s * (ln_mu_es - ls) + (s - eps_s) + stirling_minus_ln_gamma_p1(s)?;
+        neumaier_add(&mut k_sum, &mut k_comp, kt);
+        neumaier_add(&mut f_sum, &mut f_comp, (tb + ts) + lse);
     }
-    sum + comp
+    Ok((k_sum + k_comp, f_sum + f_comp))
 }
 
 fn estimate_pin_with_scratch(
@@ -1388,6 +1522,8 @@ fn estimate_pin_with_scratch(
     let sells: &[f64] = sells_buf;
     let ln_buys: &[f64] = ln_buys_buf;
     let ln_sells: &[f64] = ln_sells_buf;
+    let sum_b = sum_unrolled4_compensated(buys);
+    let sum_s = sum_unrolled4_compensated(sells);
 
     let (n_starts_total, feasible_starts) = match &config.init_strategy {
         PinInitStrategy::YanZhangGrid => {
@@ -1431,6 +1567,8 @@ fn estimate_pin_with_scratch(
         sells,
         ln_buys,
         ln_sells,
+        sum_b,
+        sum_s,
     };
     let outcomes: Vec<Option<StartOutcome>> = if n_threads == 1 || n_starts_feasible < 4 {
         feasible_starts
@@ -1438,17 +1576,30 @@ fn estimate_pin_with_scratch(
             .map(|s| run_single_start_soa(soa, s, config.variant, &bfgs_cfg, serial_ws))
             .collect()
     } else {
-        let chunk_size = n_starts_feasible.div_ceil(n_threads);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let next_ref = &next_idx;
+        let starts_ref = &feasible_starts;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(n_threads);
-            for chunk in feasible_starts.chunks(chunk_size) {
+            for _ in 0..n_threads {
                 let variant = config.variant;
                 handles.push(scope.spawn(move || {
                     let mut ws = BfgsWorkspace::new(5);
-                    chunk
-                        .iter()
-                        .map(|s| run_single_start_soa(soa, s, variant, &bfgs_cfg, &mut ws))
-                        .collect::<Vec<_>>()
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n_starts_feasible {
+                            break;
+                        }
+                        local.push(run_single_start_soa(
+                            soa,
+                            &starts_ref[i],
+                            variant,
+                            &bfgs_cfg,
+                            &mut ws,
+                        ));
+                    }
+                    local
                 }));
             }
             let mut all = Vec::with_capacity(n_starts_feasible);
@@ -1490,13 +1641,12 @@ fn estimate_pin_with_scratch(
         detail: "no starting point yielded a valid finite likelihood".to_string(),
     })?;
 
-    newton_polish_winner_soa(buys, sells, ln_buys, ln_sells, &mut winner, config.variant);
+    newton_polish_winner_soa(soa, &mut winner, config.variant);
 
-    let stirling_const = stirling_baseline_soa(buys, sells, ln_buys, ln_sells);
-    let stirling_minus_fact = stirling_minus_fact_soa(buys, sells)?;
     let params = winner.params;
-    let kernel_log_likelihood = winner.kernel_ll + stirling_const;
-    let log_likelihood = winner.kernel_ll + stirling_minus_fact;
+    // Compute final reported log-likelihoods once using exact per-day Neumaier summation
+    // so 100k+ trade-count regimes agree with `pin_log_likelihood_and_grad` to ~0 ulps.
+    let (kernel_log_likelihood, log_likelihood) = exact_pin_log_likelihoods_soa(soa, &params)?;
     let pin = params.pin();
 
     let k_params = match config.variant {
@@ -1515,7 +1665,7 @@ fn estimate_pin_with_scratch(
         || params.mu <= btol;
 
     let (hessian_theta, se_pin, se_params) = if config.compute_se && !at_boundary {
-        match pin_observed_hessian(days, &params) {
+        match pin_observed_hessian_soa(buys, sells, &params) {
             Ok(h) => {
                 let (se_p, se_th) = compute_pin_standard_errors(&h, &params, config.variant);
                 (Some(h), se_p, se_th)
@@ -1611,39 +1761,48 @@ pub fn estimate_pin_panel(
         return Ok(out);
     }
 
-    // Avoid thread oversubscription: parallelize across assets, run inner starts serially
+    // Avoid thread oversubscription: dynamically load-balance assets across workers
     // with per-thread reusable BFGS & SoA workspaces (zero inner-loop allocations).
     let mut inner_cfg = config.clone();
     inner_cfg.num_threads = 1;
-    let chunk_size = n_assets.div_ceil(n_threads);
+    let next_asset = std::sync::atomic::AtomicUsize::new(0);
+    let next_ref = &next_asset;
 
-    let chunk_results: Vec<Result<Vec<(String, PinResult)>>> = std::thread::scope(|scope| {
+    let chunk_results: Vec<Result<Vec<(usize, String, PinResult)>>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(n_threads);
-        for chunk in panel.chunks(chunk_size) {
+        for _ in 0..n_threads {
             let cfg_ref = &inner_cfg;
-            handles.push(scope.spawn(move || -> Result<Vec<(String, PinResult)>> {
-                let mut buys_buf = Vec::new();
-                let mut sells_buf = Vec::new();
-                let mut ln_buys_buf = Vec::new();
-                let mut ln_sells_buf = Vec::new();
-                let mut ws = BfgsWorkspace::new(5);
-                let mut local = Vec::with_capacity(chunk.len());
-                for &(sym, days) in chunk {
-                    local.push((
-                        sym.to_string(),
-                        estimate_pin_with_scratch(
-                            days,
-                            cfg_ref,
-                            &mut buys_buf,
-                            &mut sells_buf,
-                            &mut ln_buys_buf,
-                            &mut ln_sells_buf,
-                            &mut ws,
-                        )?,
-                    ));
-                }
-                Ok(local)
-            }));
+            handles.push(
+                scope.spawn(move || -> Result<Vec<(usize, String, PinResult)>> {
+                    let mut buys_buf = Vec::new();
+                    let mut sells_buf = Vec::new();
+                    let mut ln_buys_buf = Vec::new();
+                    let mut ln_sells_buf = Vec::new();
+                    let mut ws = BfgsWorkspace::new(5);
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n_assets {
+                            break;
+                        }
+                        let (sym, days) = panel[i];
+                        local.push((
+                            i,
+                            sym.to_string(),
+                            estimate_pin_with_scratch(
+                                days,
+                                cfg_ref,
+                                &mut buys_buf,
+                                &mut sells_buf,
+                                &mut ln_buys_buf,
+                                &mut ln_sells_buf,
+                                &mut ws,
+                            )?,
+                        ));
+                    }
+                    Ok(local)
+                }),
+            );
         }
         handles
             .into_iter()
@@ -1657,10 +1816,13 @@ pub fn estimate_pin_panel(
             .collect()
     });
 
-    let mut out = Vec::with_capacity(n_assets);
+    let mut slots: Vec<Option<(String, PinResult)>> = vec![None; n_assets];
     for chunk_res in chunk_results {
-        out.extend(chunk_res?);
+        for (i, sym, res) in chunk_res? {
+            slots[i] = Some((sym, res));
+        }
     }
+    let out: Vec<(String, PinResult)> = slots.into_iter().flatten().collect();
     Ok(out)
 }
 

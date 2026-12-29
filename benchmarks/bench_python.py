@@ -1373,6 +1373,7 @@ def bench_dataset(
     median_e2e = float(io_ms + median_comp)
     return {
         "input": str(path),
+        "n_rows": int(payload["n_rows"]),
         "runs": len(warm_runs_ms),
         "io_ms": float(io_ms),
         "cold_compute_ms": float(cold_compute_ms),
@@ -1422,6 +1423,13 @@ def main() -> None:
             f"median_e2e={res['median_e2e_ms']:.2f} ms | peak_rss={res['peak_rss_mb']:.1f} MB",
             flush=True,
         )
+
+    if "scale.csv" in results["datasets"]:
+        sc = results["datasets"]["scale.csv"]
+        results["scale_n"] = int(sc["n_rows"])
+        results["scale_ms_median"] = float(sc["median_compute_ms"])
+        results["scale_io_ms"] = float(sc["io_ms"])
+        results["scale_runs_ms"] = [float(v) for v in sc["compute_runs_ms"]]
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

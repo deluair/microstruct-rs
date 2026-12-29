@@ -241,7 +241,8 @@ impl Matrix {
     }
 
     /// Computes the symmetric Gram matrix `self^T * self` (`cols x cols`) directly without
-    /// transposing `self`, using 4x-unrolled 256-row blocks folded into Neumaier compensation.
+    /// transposing `self`, using a single reusable triangular workspace buffer and 4-row
+    /// cache-blocked outer-product accumulation folded into Neumaier compensation.
     pub fn gram_ata(&self) -> Self {
         const BLOCK: usize = 256;
         let m = self.rows;
@@ -251,20 +252,15 @@ impl Matrix {
             return out;
         }
         let tri_len = n * (n + 1) / 2;
-        let mut sum = vec![0.0; tri_len];
-        let mut comp = vec![0.0; tri_len];
-        let mut b0 = vec![0.0; tri_len];
-        let mut b1 = vec![0.0; tri_len];
-        let mut b2 = vec![0.0; tri_len];
-        let mut b3 = vec![0.0; tri_len];
+        // Single contiguous allocation for (sum, comp, blk) instead of 6 separate Vecs.
+        let mut scratch = vec![0.0; tri_len * 3];
+        let (sum, rest) = scratch.split_at_mut(tri_len);
+        let (comp, blk) = rest.split_at_mut(tri_len);
 
         let mut row = 0usize;
         while row < m {
             let block_end = (row + BLOCK).min(m);
-            b0.fill(0.0);
-            b1.fill(0.0);
-            b2.fill(0.0);
-            b3.fill(0.0);
+            blk.fill(0.0);
 
             let mut r = row;
             while r + 4 <= block_end {
@@ -278,12 +274,22 @@ impl Matrix {
                     let a1 = r1[i];
                     let a2 = r2[i];
                     let a3 = r3[i];
-                    for j in i..n {
-                        b0[idx] += a0 * r0[j];
-                        b1[idx] += a1 * r1[j];
-                        b2[idx] += a2 * r2[j];
-                        b3[idx] += a3 * r3[j];
+                    let mut j = i;
+                    while j + 4 <= n {
+                        blk[idx] += a0 * r0[j] + a1 * r1[j] + a2 * r2[j] + a3 * r3[j];
+                        blk[idx + 1] +=
+                            a0 * r0[j + 1] + a1 * r1[j + 1] + a2 * r2[j + 1] + a3 * r3[j + 1];
+                        blk[idx + 2] +=
+                            a0 * r0[j + 2] + a1 * r1[j + 2] + a2 * r2[j + 2] + a3 * r3[j + 2];
+                        blk[idx + 3] +=
+                            a0 * r0[j + 3] + a1 * r1[j + 3] + a2 * r2[j + 3] + a3 * r3[j + 3];
+                        idx += 4;
+                        j += 4;
+                    }
+                    while j < n {
+                        blk[idx] += a0 * r0[j] + a1 * r1[j] + a2 * r2[j] + a3 * r3[j];
                         idx += 1;
+                        j += 1;
                     }
                 }
                 r += 4;
@@ -294,7 +300,7 @@ impl Matrix {
                 for i in 0..n {
                     let ai = rr[i];
                     for &rj in &rr[i..n] {
-                        b0[idx] += ai * rj;
+                        blk[idx] += ai * rj;
                         idx += 1;
                     }
                 }
@@ -302,7 +308,7 @@ impl Matrix {
             }
 
             for idx in 0..tri_len {
-                let bsum = (b0[idx] + b1[idx]) + (b2[idx] + b3[idx]);
+                let bsum = blk[idx];
                 let s = sum[idx];
                 let t = s + bsum;
                 if s.abs() >= bsum.abs() {
@@ -327,7 +333,8 @@ impl Matrix {
         out
     }
 
-    /// Matrix multiplication `self * rhs`.
+    /// Matrix multiplication `self * rhs` using cache-blocked `i-k-j` tiles (`BM=64, BK=64, BN=64`)
+    /// with 4x-unrolled FMA-friendly inner loops and block-level Neumaier compensation.
     pub fn matmul(&self, rhs: &Self) -> Result<Self> {
         if self.cols != rhs.rows {
             return Err(MicrostructError::DimensionMismatch {
@@ -339,14 +346,102 @@ impl Matrix {
         let m = self.rows;
         let k = self.cols;
         let n = rhs.cols;
-        let rhs_t = rhs.transpose();
         let mut out = Self::zeros(m, n);
-        for i in 0..m {
-            let row_a = &self.data[i * k..(i + 1) * k];
-            for j in 0..n {
-                let col_b = &rhs_t.data[j * k..(j + 1) * k];
-                out.data[i * n + j] = dot_unrolled4_compensated(row_a, col_b);
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(out);
+        }
+
+        // Fast direct i-k-j path for small matrices (avoids block buffer overhead).
+        if m.saturating_mul(k).saturating_mul(n) <= 4_096 {
+            for i in 0..m {
+                let a_row = &self.data[i * k..(i + 1) * k];
+                let c_row = &mut out.data[i * n..(i + 1) * n];
+                for (kk, &aik) in a_row.iter().enumerate() {
+                    if aik == 0.0 {
+                        continue;
+                    }
+                    let b_row = &rhs.data[kk * n..(kk + 1) * n];
+                    let mut j = 0usize;
+                    while j + 4 <= n {
+                        c_row[j] += aik * b_row[j];
+                        c_row[j + 1] += aik * b_row[j + 1];
+                        c_row[j + 2] += aik * b_row[j + 2];
+                        c_row[j + 3] += aik * b_row[j + 3];
+                        j += 4;
+                    }
+                    while j < n {
+                        c_row[j] += aik * b_row[j];
+                        j += 1;
+                    }
+                }
             }
+            return Ok(out);
+        }
+
+        const BM: usize = 64;
+        const BK: usize = 64;
+        const BN: usize = 64;
+        let mut comp = vec![0.0; m * n];
+        let mut tile = vec![0.0; BM * BN];
+
+        let mut i0 = 0usize;
+        while i0 < m {
+            let i_end = (i0 + BM).min(m);
+            let bm_eff = i_end - i0;
+            let mut j0 = 0usize;
+            while j0 < n {
+                let j_end = (j0 + BN).min(n);
+                let bn_eff = j_end - j0;
+                let mut k0 = 0usize;
+                while k0 < k {
+                    let k_end = (k0 + BK).min(k);
+                    tile[..bm_eff * bn_eff].fill(0.0);
+                    for ii in 0..bm_eff {
+                        let a_row = &self.data[(i0 + ii) * k..];
+                        let t_row = &mut tile[ii * bn_eff..(ii + 1) * bn_eff];
+                        for (kk, &aik) in a_row.iter().enumerate().take(k_end).skip(k0) {
+                            if aik == 0.0 {
+                                continue;
+                            }
+                            let b_slice = &rhs.data[kk * n + j0..kk * n + j_end];
+                            let mut jj = 0usize;
+                            while jj + 4 <= bn_eff {
+                                t_row[jj] += aik * b_slice[jj];
+                                t_row[jj + 1] += aik * b_slice[jj + 1];
+                                t_row[jj + 2] += aik * b_slice[jj + 2];
+                                t_row[jj + 3] += aik * b_slice[jj + 3];
+                                jj += 4;
+                            }
+                            while jj < bn_eff {
+                                t_row[jj] += aik * b_slice[jj];
+                                jj += 1;
+                            }
+                        }
+                    }
+                    // Fold L1-resident tile into Neumaier compensated output matrix.
+                    for ii in 0..bm_eff {
+                        let base = (i0 + ii) * n + j0;
+                        let t_row = &tile[ii * bn_eff..(ii + 1) * bn_eff];
+                        for jj in 0..bn_eff {
+                            let bsum = t_row[jj];
+                            let s = out.data[base + jj];
+                            let t = s + bsum;
+                            if s.abs() >= bsum.abs() {
+                                comp[base + jj] += (s - t) + bsum;
+                            } else {
+                                comp[base + jj] += (bsum - t) + s;
+                            }
+                            out.data[base + jj] = t;
+                        }
+                    }
+                    k0 = k_end;
+                }
+                j0 = j_end;
+            }
+            i0 = i_end;
+        }
+        for (o, c) in out.data.iter_mut().zip(comp.iter()) {
+            *o += *c;
         }
         Ok(out)
     }
@@ -640,7 +735,7 @@ impl Matrix {
 
         let k_rhs = rhs.cols;
         // Transpose once to contiguous column-major flat buffers so Householder operations
-        // stream unit-stride slices without any inner-loop heap allocations.
+        // stream unit-stride slices with 4-column cache-blocked reflector application.
         let mut r_cols = vec![0.0; p * m];
         for i in 0..m {
             let row = &self.data[i * p..(i + 1) * p];
@@ -694,18 +789,10 @@ impl Matrix {
             let beta = 2.0 / v_norm_sq;
             let v_slice: &[f64] = &*col_k;
 
-            // Apply reflector to remaining columns j = (k + 1)..p of R.
-            for j_off in 0..(p - k - 1) {
-                let target = &mut right[j_off * m + k..(j_off + 1) * m];
-                let tau = beta * dot_unrolled4_compensated(v_slice, target);
-                axpy_neg_unrolled4(tau, v_slice, target);
-            }
-            // Apply reflector to RHS columns.
-            for j in 0..k_rhs {
-                let target = &mut qty_cols[j * m + k..(j + 1) * m];
-                let tau = beta * dot_unrolled4_compensated(v_slice, target);
-                axpy_neg_unrolled4(tau, v_slice, target);
-            }
+            // Apply reflector to remaining columns j = (k + 1)..p in 4-column cache-blocked tiles.
+            apply_householder_to_cols_tiled(m, k, p - k - 1, beta, v_slice, right);
+            // Apply reflector to RHS columns in 4-column cache-blocked tiles.
+            apply_householder_to_cols_tiled(m, k, k_rhs, beta, v_slice, &mut qty_cols);
         }
 
         // Scale-invariant rank check via diagonal of R.
@@ -817,11 +904,7 @@ impl Matrix {
 
             if beta > 0.0 {
                 let v_slice: &[f64] = &*col_k;
-                for j_off in 0..(n - k - 1) {
-                    let target = &mut right[j_off * m + k..(j_off + 1) * m];
-                    let tau = beta * dot_unrolled4_compensated(v_slice, target);
-                    axpy_neg_unrolled4(tau, v_slice, target);
-                }
+                apply_householder_to_cols_tiled(m, k, n - k - 1, beta, v_slice, right);
             }
         }
 
@@ -845,11 +928,7 @@ impl Matrix {
                 continue;
             }
             let v_slice = &work_cols[k * m + k..(k + 1) * m];
-            for j in k..n {
-                let q_col = &mut q_cols[j * m + k..(j + 1) * m];
-                let tau = beta * dot_unrolled4_compensated(v_slice, q_col);
-                axpy_neg_unrolled4(tau, v_slice, q_col);
-            }
+            apply_householder_to_cols_tiled(m, k, n - k, beta, v_slice, &mut q_cols[k * m..]);
         }
         let mut q_data = vec![0.0; m * n];
         for j in 0..n {
@@ -1231,6 +1310,350 @@ impl Matrix {
     }
 }
 
+/// Applies a Householder reflector `(beta, v)` to `n_cols` contiguous column-major columns
+/// (stride `m`, starting at row `k`) using 4-column cache-blocked tiles so `v` is loaded once
+/// per 4 columns rather than once per column.
+#[inline]
+pub(crate) fn apply_householder_to_cols_tiled(
+    m: usize,
+    k: usize,
+    n_cols: usize,
+    beta: f64,
+    v: &[f64],
+    cols: &mut [f64],
+) {
+    const BLOCK: usize = 256;
+    let len = v.len();
+    let mut j = 0usize;
+    let mut rem_slice = &mut cols[..n_cols * m];
+
+    while j + 4 <= n_cols {
+        let (c0_full, rest1) = rem_slice.split_at_mut(m);
+        let (c1_full, rest2) = rest1.split_at_mut(m);
+        let (c2_full, rest3) = rest2.split_at_mut(m);
+        let (c3_full, rest4) = rest3.split_at_mut(m);
+        let c0 = &mut c0_full[k..k + len];
+        let c1 = &mut c1_full[k..k + len];
+        let c2 = &mut c2_full[k..k + len];
+        let c3 = &mut c3_full[k..k + len];
+
+        let mut sum = [0.0_f64; 4];
+        let mut comp = [0.0_f64; 4];
+        let mut off = 0usize;
+        while off < len {
+            let end = (off + BLOCK).min(len);
+            let mut s0 = 0.0;
+            let mut s1 = 0.0;
+            let mut s2 = 0.0;
+            let mut s3 = 0.0;
+            let mut i = off;
+            while i + 2 <= end {
+                let vi0 = v[i];
+                let vi1 = v[i + 1];
+                s0 += vi0 * c0[i] + vi1 * c0[i + 1];
+                s1 += vi0 * c1[i] + vi1 * c1[i + 1];
+                s2 += vi0 * c2[i] + vi1 * c2[i + 1];
+                s3 += vi0 * c3[i] + vi1 * c3[i + 1];
+                i += 2;
+            }
+            if i < end {
+                let vi = v[i];
+                s0 += vi * c0[i];
+                s1 += vi * c1[i];
+                s2 += vi * c2[i];
+                s3 += vi * c3[i];
+            }
+            let bs = [s0, s1, s2, s3];
+            for lane in 0..4 {
+                let s = sum[lane];
+                let b = bs[lane];
+                let t = s + b;
+                if s.abs() >= b.abs() {
+                    comp[lane] += (s - t) + b;
+                } else {
+                    comp[lane] += (b - t) + s;
+                }
+                sum[lane] = t;
+            }
+            off = end;
+        }
+        let tau0 = beta * (sum[0] + comp[0]);
+        let tau1 = beta * (sum[1] + comp[1]);
+        let tau2 = beta * (sum[2] + comp[2]);
+        let tau3 = beta * (sum[3] + comp[3]);
+
+        let mut i = 0usize;
+        while i + 2 <= len {
+            let vi0 = v[i];
+            let vi1 = v[i + 1];
+            c0[i] -= tau0 * vi0;
+            c0[i + 1] -= tau0 * vi1;
+            c1[i] -= tau1 * vi0;
+            c1[i + 1] -= tau1 * vi1;
+            c2[i] -= tau2 * vi0;
+            c2[i + 1] -= tau2 * vi1;
+            c3[i] -= tau3 * vi0;
+            c3[i + 1] -= tau3 * vi1;
+            i += 2;
+        }
+        if i < len {
+            let vi = v[i];
+            c0[i] -= tau0 * vi;
+            c1[i] -= tau1 * vi;
+            c2[i] -= tau2 * vi;
+            c3[i] -= tau3 * vi;
+        }
+
+        rem_slice = rest4;
+        j += 4;
+    }
+
+    if j + 2 <= n_cols {
+        let (c0_full, rest1) = rem_slice.split_at_mut(m);
+        let (c1_full, rest2) = rest1.split_at_mut(m);
+        let c0 = &mut c0_full[k..k + len];
+        let c1 = &mut c1_full[k..k + len];
+        let mut sum0 = 0.0;
+        let mut comp0 = 0.0;
+        let mut sum1 = 0.0;
+        let mut comp1 = 0.0;
+        let mut off = 0usize;
+        while off < len {
+            let end = (off + BLOCK).min(len);
+            let mut s0a = 0.0;
+            let mut s0b = 0.0;
+            let mut s1a = 0.0;
+            let mut s1b = 0.0;
+            let mut i = off;
+            while i + 2 <= end {
+                let vi0 = v[i];
+                let vi1 = v[i + 1];
+                s0a += vi0 * c0[i];
+                s0b += vi1 * c0[i + 1];
+                s1a += vi0 * c1[i];
+                s1b += vi1 * c1[i + 1];
+                i += 2;
+            }
+            let mut b0 = s0a + s0b;
+            let mut b1 = s1a + s1b;
+            if i < end {
+                let vi = v[i];
+                b0 += vi * c0[i];
+                b1 += vi * c1[i];
+            }
+            let t0 = sum0 + b0;
+            if sum0.abs() >= b0.abs() {
+                comp0 += (sum0 - t0) + b0;
+            } else {
+                comp0 += (b0 - t0) + sum0;
+            }
+            sum0 = t0;
+            let t1 = sum1 + b1;
+            if sum1.abs() >= b1.abs() {
+                comp1 += (sum1 - t1) + b1;
+            } else {
+                comp1 += (b1 - t1) + sum1;
+            }
+            sum1 = t1;
+            off = end;
+        }
+        let tau0 = beta * (sum0 + comp0);
+        let tau1 = beta * (sum1 + comp1);
+        let mut i = 0usize;
+        while i + 2 <= len {
+            let vi0 = v[i];
+            let vi1 = v[i + 1];
+            c0[i] -= tau0 * vi0;
+            c0[i + 1] -= tau0 * vi1;
+            c1[i] -= tau1 * vi0;
+            c1[i + 1] -= tau1 * vi1;
+            i += 2;
+        }
+        if i < len {
+            let vi = v[i];
+            c0[i] -= tau0 * vi;
+            c1[i] -= tau1 * vi;
+        }
+        rem_slice = rest2;
+        j += 2;
+    }
+
+    while j < n_cols {
+        let (c0_full, rest) = rem_slice.split_at_mut(m);
+        let target = &mut c0_full[k..k + len];
+        let tau = beta * dot_unrolled4_compensated(v, target);
+        axpy_neg_unrolled4(tau, v, target);
+        rem_slice = rest;
+        j += 1;
+    }
+}
+
+/// Factors an in-place column-major `m x width` (`m >= width`) buffer into a `width x width`
+/// row-major upper-triangular matrix `R` using 4-column cache-blocked Householder reflectors.
+pub(crate) fn householder_upper_r_in_place(
+    m: usize,
+    width: usize,
+    work_cols: &mut [f64],
+    r_out: &mut [f64],
+) {
+    r_out[..width * width].fill(0.0);
+    for k in 0..width {
+        let (left, right) = work_cols.split_at_mut((k + 1) * m);
+        // Write upper entries already computed for column k (rows 0..k).
+        let col_k_full = &left[k * m..(k + 1) * m];
+        for (i, &val) in col_k_full.iter().enumerate().take(k) {
+            r_out[i * width + k] = val;
+        }
+        let col_k = &mut left[k * m + k..(k + 1) * m];
+        let mut max_abs = 0.0_f64;
+        for &val in col_k.iter() {
+            max_abs = max_abs.max(val.abs());
+        }
+        if max_abs == 0.0 {
+            r_out[k * width + k] = 0.0;
+            continue;
+        }
+        let inv_max = 1.0 / max_abs;
+        for val in col_k.iter_mut() {
+            *val *= inv_max;
+        }
+        let ss = dot_unrolled4_compensated(col_k, col_k);
+        let norm_scaled = ss.sqrt();
+        let x0_scaled = col_k[0];
+        let alpha_scaled = if x0_scaled >= 0.0 {
+            -norm_scaled
+        } else {
+            norm_scaled
+        };
+        let v0_scaled = x0_scaled - alpha_scaled;
+        r_out[k * width + k] = alpha_scaled * max_abs;
+
+        let tail_sq = dot_unrolled4_compensated(&col_k[1..], &col_k[1..]);
+        let v_norm_sq = v0_scaled * v0_scaled + tail_sq;
+        col_k[0] = v0_scaled;
+        if v_norm_sq == 0.0 {
+            continue;
+        }
+        let beta = 2.0 / v_norm_sq;
+        let v_slice: &[f64] = &*col_k;
+        apply_householder_to_cols_tiled(m, k, width - k - 1, beta, v_slice, right);
+    }
+}
+
+/// Parallel Tall-Skinny QR (TSQR) via `std::thread::scope` over virtual column-major chunks
+/// generated by `fill_chunk(row_start, row_end, col_major_buf)`. Returns the global `width x width`
+/// row-major upper-triangular matrix `R` without ever materializing the full `m x width` matrix.
+pub(crate) fn tsqr_upper_with_threads<F>(
+    m: usize,
+    width: usize,
+    num_threads: usize,
+    fill_chunk: F,
+) -> Result<Vec<f64>>
+where
+    F: Fn(usize, usize, &mut [f64]) + Sync,
+{
+    if m < width || width == 0 {
+        return Err(MicrostructError::DimensionMismatch {
+            expected: "rows >= width > 0".to_string(),
+            actual: format!("{m} x {width}"),
+            context: "linalg::tsqr_upper_with_threads",
+        });
+    }
+
+    let resolved = num_threads.max(1);
+    let max_chunks = (m / width).max(1);
+    let n_chunks = if resolved == 1 || m < 2_048.max(width * 4) {
+        1
+    } else {
+        // Target L2-resident chunks (~1024-2048 rows) balanced across workers.
+        let target = resolved.saturating_mul(2).max(2);
+        target.min(max_chunks)
+    };
+
+    if n_chunks == 1 {
+        let mut work = vec![0.0; m * width];
+        fill_chunk(0, m, &mut work);
+        let mut r_out = vec![0.0; width * width];
+        householder_upper_r_in_place(m, width, &mut work, &mut r_out);
+        return Ok(r_out);
+    }
+
+    let base_rows = m / n_chunks;
+    let rem_rows = m % n_chunks;
+    let mut chunk_bounds = Vec::with_capacity(n_chunks);
+    let mut cursor = 0usize;
+    for c in 0..n_chunks {
+        let rows_c = base_rows + usize::from(c < rem_rows);
+        chunk_bounds.push((cursor, cursor + rows_c));
+        cursor += rows_c;
+    }
+
+    let n_workers = resolved.min(n_chunks);
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let next_ref = &next_chunk;
+    let bounds_ref = &chunk_bounds;
+    let fill_ref = &fill_chunk;
+    let mut r_blocks = vec![0.0; n_chunks * width * width];
+
+    type TsqrChunkOut = Vec<(usize, Vec<f64>)>;
+    let parts: Vec<Result<TsqrChunkOut>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_workers);
+        for _ in 0..n_workers {
+            handles.push(scope.spawn(move || -> Result<TsqrChunkOut> {
+                let mut local_work = vec![0.0; (base_rows + 1) * width];
+                let mut local_out = Vec::new();
+                loop {
+                    let c = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if c >= n_chunks {
+                        break;
+                    }
+                    let (r0, r1) = bounds_ref[c];
+                    let mc = r1 - r0;
+                    let work_slice = &mut local_work[..mc * width];
+                    fill_ref(r0, r1, work_slice);
+                    let mut rc = vec![0.0; width * width];
+                    householder_upper_r_in_place(mc, width, work_slice, &mut rc);
+                    local_out.push((c, rc));
+                }
+                Ok(local_out)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(res) => res,
+                Err(_) => Err(MicrostructError::NumericalInstability {
+                    context: "linalg::tsqr_upper_with_threads",
+                    detail: "worker thread terminated unexpectedly".to_string(),
+                }),
+            })
+            .collect()
+    });
+
+    for part in parts {
+        for (c, rc) in part? {
+            let dst = c * width * width;
+            r_blocks[dst..dst + width * width].copy_from_slice(&rc);
+        }
+    }
+
+    // Reduce stacked upper-triangular R blocks into one global upper-triangular R (width x width).
+    let red_m = n_chunks * width;
+    let mut red_cols = vec![0.0; red_m * width];
+    for c in 0..n_chunks {
+        let src = &r_blocks[c * width * width..(c + 1) * width * width];
+        let row_base = c * width;
+        for i in 0..width {
+            for j in i..width {
+                red_cols[j * red_m + row_base + i] = src[i * width + j];
+            }
+        }
+    }
+    let mut r_global = vec![0.0; width * width];
+    householder_upper_r_in_place(red_m, width, &mut red_cols, &mut r_global);
+    Ok(r_global)
+}
+
 /// Computes `y[i] -= alpha * x[i]` in place using 4x-unrolled chunks for AVX2/NEON auto-vectorization.
 #[inline]
 pub(crate) fn axpy_neg_unrolled4(alpha: f64, x: &[f64], y: &mut [f64]) {
@@ -1254,8 +1677,23 @@ pub(crate) fn axpy_neg_unrolled4(alpha: f64, x: &[f64], y: &mut [f64]) {
 /// outer Neumaier compensated accumulator (`< 1e-14` relative error without $O(n\epsilon)$ drift).
 #[inline]
 pub(crate) fn dot_unrolled4_compensated(a: &[f64], b: &[f64]) -> f64 {
-    const BLOCK: usize = 256;
     let n = a.len().min(b.len());
+    if n <= 8 {
+        let mut s = 0.0;
+        let mut c = 0.0;
+        for i in 0..n {
+            let p = a[i] * b[i];
+            let t = s + p;
+            if s.abs() >= p.abs() {
+                c += (s - t) + p;
+            } else {
+                c += (p - t) + s;
+            }
+            s = t;
+        }
+        return s + c;
+    }
+    const BLOCK: usize = 256;
     let mut sum = 0.0;
     let mut comp = 0.0;
 

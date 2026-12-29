@@ -5,18 +5,19 @@
   "datasets": {
     "parity.csv": {
       "input": "/tmp/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/parity.csv",
+      "n_rows": 12500,
       "runs": 1,
-      "io_ms": 12.182519014459103,
-      "cold_compute_ms": 17730.793745984556,
+      "io_ms": 15.590999013511464,
+      "cold_compute_ms": 53688.410018978175,
       "compute_runs_ms": [
-        17730.793745984556
+        53688.410018978175
       ],
-      "median_compute_ms": 17730.793745984556,
+      "median_compute_ms": 53688.410018978175,
       "e2e_runs_ms": [
-        17742.976264999015
+        53704.001017991686
       ],
-      "median_e2e_ms": 17742.976264999015,
-      "peak_rss_mb": 168.9375,
+      "median_e2e_ms": 53704.001017991686,
+      "peak_rss_mb": 168.20703125,
       "estimates": {
         "panel_liquidity": {
           "n_assets": 50,
@@ -2322,18 +2323,19 @@
     },
     "parity_hf.csv": {
       "input": "/tmp/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/parity_hf.csv",
+      "n_rows": 10000,
       "runs": 1,
-      "io_ms": 4.732319008326158,
-      "cold_compute_ms": 8.166706014890224,
+      "io_ms": 6.112805014709011,
+      "cold_compute_ms": 11.281182989478111,
       "compute_runs_ms": [
-        8.166706014890224
+        11.281182989478111
       ],
-      "median_compute_ms": 8.166706014890224,
+      "median_compute_ms": 11.281182989478111,
       "e2e_runs_ms": [
-        12.899025023216382
+        17.393988004187122
       ],
-      "median_e2e_ms": 12.899025023216382,
-      "peak_rss_mb": 170.8125,
+      "median_e2e_ms": 17.393988004187122,
+      "peak_rss_mb": 170.08203125,
       "estimates": {
         "liquidity": {
           "n_obs": 10000,
@@ -2405,18 +2407,19 @@
     },
     "parity_discovery.csv": {
       "input": "/tmp/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/parity_discovery.csv",
+      "n_rows": 5000,
       "runs": 1,
-      "io_ms": 1.9757060217671096,
-      "cold_compute_ms": 17.92691499576904,
+      "io_ms": 2.5072700227610767,
+      "cold_compute_ms": 23.039779014652595,
       "compute_runs_ms": [
-        17.92691499576904
+        23.039779014652595
       ],
-      "median_compute_ms": 17.92691499576904,
+      "median_compute_ms": 23.039779014652595,
       "e2e_runs_ms": [
-        19.90262101753615
+        25.54704903741367
       ],
-      "median_e2e_ms": 19.90262101753615,
-      "peak_rss_mb": 171.9375,
+      "median_e2e_ms": 25.54704903741367,
+      "peak_rss_mb": 171.22265625,
       "estimates": {
         "discovery": {
           "n_venues": 3,
@@ -2506,22 +2509,23 @@
     },
     "scale.csv": {
       "input": "/tmp/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/scale.csv",
+      "n_rows": 500000,
       "runs": 3,
-      "io_ms": 68.49147300818004,
-      "cold_compute_ms": 83.83552898885682,
+      "io_ms": 71.62404200062156,
+      "cold_compute_ms": 84.45865000248887,
       "compute_runs_ms": [
-        82.48394698603079,
-        81.39127798494883,
-        81.91656900453381
+        84.91534402128309,
+        85.15963199897669,
+        85.45208899886347
       ],
-      "median_compute_ms": 81.91656900453381,
+      "median_compute_ms": 85.15963199897669,
       "e2e_runs_ms": [
-        150.97541999421082,
-        149.88275099312887,
-        150.40804201271385
+        156.53938602190465,
+        156.78367399959825,
+        157.07613099948503
       ],
-      "median_e2e_ms": 150.40804201271385,
-      "peak_rss_mb": 300.1875,
+      "median_e2e_ms": 156.78367399959825,
+      "peak_rss_mb": 299.22265625,
       "estimates": {
         "panel_liquidity": {
           "n_assets": 500,
@@ -2570,22 +2574,23 @@
     },
     "scale_hf.csv": {
       "input": "/tmp/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/scale_hf.csv",
+      "n_rows": 200000,
       "runs": 3,
-      "io_ms": 15.36047802073881,
-      "cold_compute_ms": 124.81387000298128,
+      "io_ms": 15.970204025506973,
+      "cold_compute_ms": 216.93597600096837,
       "compute_runs_ms": [
-        109.03253799187951,
-        116.64893801207654,
-        107.88889499963261
+        260.2287899935618,
+        254.89208698854782,
+        233.8873950066045
       ],
-      "median_compute_ms": 109.03253799187951,
+      "median_compute_ms": 254.89208698854782,
       "e2e_runs_ms": [
-        124.39301601261832,
-        132.00941603281535,
-        123.24937302037142
+        276.1989940190688,
+        270.8622910140548,
+        249.85759903211147
       ],
-      "median_e2e_ms": 124.39301601261832,
-      "peak_rss_mb": 300.1875,
+      "median_e2e_ms": 270.8622910140548,
+      "peak_rss_mb": 299.22265625,
       "estimates": {
         "liquidity": {
           "n_obs": 200000,
@@ -2649,22 +2654,23 @@
     },
     "scale_pin.csv": {
       "input": "/tmp/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/scale_pin.csv",
+      "n_rows": 25000,
       "runs": 3,
-      "io_ms": 3.202174004400149,
-      "cold_compute_ms": 34717.44130901061,
+      "io_ms": 3.1553419830743223,
+      "cold_compute_ms": 99305.29814001056,
       "compute_runs_ms": [
-        35492.40683100652,
-        29608.148141007405,
-        33918.777354992926
+        62344.49451699038,
+        59808.91432700446,
+        70560.01160200685
       ],
-      "median_compute_ms": 33918.777354992926,
+      "median_compute_ms": 62344.49451699038,
       "e2e_runs_ms": [
-        35495.60900501092,
-        29611.350315011805,
-        33921.979528997326
+        62347.649858973455,
+        59812.06966898753,
+        70563.16694398993
       ],
-      "median_e2e_ms": 33921.979528997326,
-      "peak_rss_mb": 300.1875,
+      "median_e2e_ms": 62347.649858973455,
+      "peak_rss_mb": 299.22265625,
       "estimates": {
         "panel_pin": {
           "n_assets": 100,
@@ -2689,22 +2695,23 @@
     },
     "scale_discovery.csv": {
       "input": "/tmp/rust-econ-fleet/repos/microstruct-rs/benchmarks/data/scale_discovery.csv",
+      "n_rows": 40000,
       "runs": 3,
-      "io_ms": 6.563183997059241,
-      "cold_compute_ms": 274.2413160158321,
+      "io_ms": 6.864132999908179,
+      "cold_compute_ms": 328.3989610208664,
       "compute_runs_ms": [
-        239.30701598874293,
-        319.75839802180417,
-        210.9459690109361
+        267.01427999068983,
+        293.9200050022919,
+        352.272026007995
       ],
-      "median_compute_ms": 239.30701598874293,
+      "median_compute_ms": 293.9200050022919,
       "e2e_runs_ms": [
-        245.87019998580217,
-        326.3215820188634,
-        217.50915300799534
+        273.878412990598,
+        300.78413800220005,
+        359.1361590079032
       ],
-      "median_e2e_ms": 245.87019998580217,
-      "peak_rss_mb": 300.1875,
+      "median_e2e_ms": 300.78413800220005,
+      "peak_rss_mb": 299.22265625,
       "estimates": {
         "discovery": {
           "n_venues": 3,
@@ -2768,5 +2775,13 @@
         }
       }
     }
-  }
+  },
+  "scale_n": 500000,
+  "scale_ms_median": 85.15963199897669,
+  "scale_io_ms": 71.62404200062156,
+  "scale_runs_ms": [
+    84.91534402128309,
+    85.15963199897669,
+    85.45208899886347
+  ]
 }

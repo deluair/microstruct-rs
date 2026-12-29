@@ -3,7 +3,10 @@
 //! Lien & Shrestha (2009) Modified Information Shares.
 
 use crate::error::{MicrostructError, Result};
-use crate::linalg::{cholesky_lower_in_place_unchecked, dot, dot_unrolled4_compensated, Matrix};
+use crate::linalg::{
+    cholesky_lower_in_place_unchecked, dot, dot_unrolled4_compensated, tsqr_upper_with_threads,
+    Matrix,
+};
 use crate::rng::Rng;
 use crate::special::neumaier_sum;
 
@@ -141,99 +144,16 @@ pub struct PriceDiscoveryResult {
     pub shares: Vec<MarketShare>,
 }
 
-/// Computes residuals `E = Y - X * B` and Gram matrix `E^T * E` without intermediate transposes.
-fn compute_residuals_and_gram(
-    x_mat: &Matrix,
-    b_hat: &Matrix,
-    y_mat: &Matrix,
-    store_residuals: bool,
-) -> Result<(Matrix, Matrix)> {
-    let t_eff = x_mat.rows();
-    let p_reg = x_mat.cols();
-    let n = y_mat.cols();
-    let x_slice = x_mat.as_slice();
-    let y_slice = y_mat.as_slice();
-    let b_t = b_hat.transpose();
-    let bt_slice = b_t.as_slice();
-
-    if store_residuals {
-        let mut res_data = vec![0.0; t_eff * n];
-        for row in 0..t_eff {
-            let x_row = &x_slice[row * p_reg..(row + 1) * p_reg];
-            let y_row = &y_slice[row * n..(row + 1) * n];
-            let r_row = &mut res_data[row * n..(row + 1) * n];
-            for j in 0..n {
-                let b_col = &bt_slice[j * p_reg..(j + 1) * p_reg];
-                r_row[j] = y_row[j] - dot_unrolled4_compensated(x_row, b_col);
-            }
-        }
-        let residuals = Matrix::from_row_major(t_eff, n, res_data)?;
-        let ete = residuals.gram_ata();
-        Ok((residuals, ete))
-    } else {
-        // Streaming zero-residual-matrix path used during AIC/BIC/HQIC lag selection.
-        const BLOCK: usize = 256;
-        let tri_len = n * (n + 1) / 2;
-        let mut sum = vec![0.0; tri_len];
-        let mut comp = vec![0.0; tri_len];
-        let mut blk = vec![0.0; tri_len];
-        let mut e_row = vec![0.0; n];
-
-        let mut row = 0usize;
-        while row < t_eff {
-            let end = (row + BLOCK).min(t_eff);
-            blk.fill(0.0);
-            for r in row..end {
-                let x_row = &x_slice[r * p_reg..(r + 1) * p_reg];
-                let y_row = &y_slice[r * n..(r + 1) * n];
-                for j in 0..n {
-                    let b_col = &bt_slice[j * p_reg..(j + 1) * p_reg];
-                    e_row[j] = y_row[j] - dot_unrolled4_compensated(x_row, b_col);
-                }
-                let mut idx = 0usize;
-                for i in 0..n {
-                    let ei = e_row[i];
-                    for &ej in &e_row[i..n] {
-                        blk[idx] += ei * ej;
-                        idx += 1;
-                    }
-                }
-            }
-            for idx in 0..tri_len {
-                let s = sum[idx];
-                let b = blk[idx];
-                let t = s + b;
-                if s.abs() >= b.abs() {
-                    comp[idx] += (s - t) + b;
-                } else {
-                    comp[idx] += (b - t) + s;
-                }
-                sum[idx] = t;
-            }
-            row = end;
-        }
-
-        let mut ete_data = vec![0.0; n * n];
-        let mut idx = 0usize;
-        for i in 0..n {
-            for j in i..n {
-                let v = sum[idx] + comp[idx];
-                ete_data[i * n + j] = v;
-                ete_data[j * n + i] = v;
-                idx += 1;
-            }
-        }
-        Ok((Matrix::zeros(0, n), Matrix::from_row_major(n, n, ete_data)?))
-    }
-}
-
-fn estimate_vecm_from_offset(
+/// Estimates the cointegrated VECM of fixed lag order `lags` using parallel Tall-Skinny QR
+/// (when `num_threads > 1` and `t_eff` is large) without materializing the full `T_eff x P` matrix.
+fn estimate_vecm_from_offset_with_threads(
     prices: &Matrix,
     start_row: usize,
     lags: usize,
     include_intercept: bool,
     dof_correction: DofCorrection,
     store_residuals: bool,
+    num_threads: usize,
 ) -> Result<VecmEstimate> {
     let total_rows = prices.rows();
     if start_row >= total_rows {
@@ -271,43 +191,73 @@ fn estimate_vecm_from_offset(
         });
     }
     let t_eff = t_total - lags - 1;
+    let width = p_reg + n;
 
-    let mut x_data = vec![0.0; t_eff * p_reg];
-    let mut y_data = vec![0.0; t_eff * n];
+    // Build [z_{t-1}, dp_{t-1}, ..., dp_{t-K}, intercept?, Y_t] chunk-by-chunk inside TSQR.
+    let r_global = tsqr_upper_with_threads(t_eff, width, num_threads, |r0, r1, work| {
+        let mc = r1 - r0;
+        for row_local in 0..mc {
+            let row = r0 + row_local;
+            let t = lags + 1 + row;
+            let p_t = &p_data[t * n..(t + 1) * n];
+            let p_tm1 = &p_data[(t - 1) * n..t * n];
+            let p0_tm1 = p_tm1[0];
 
-    for row in 0..t_eff {
-        let t = lags + 1 + row;
-        let p_t = &p_data[t * n..(t + 1) * n];
-        let p_tm1 = &p_data[(t - 1) * n..t * n];
-
-        let y_row = &mut y_data[row * n..(row + 1) * n];
-        for j in 0..n {
-            y_row[j] = p_t[j] - p_tm1[j];
-        }
-
-        let x_row = &mut x_data[row * p_reg..(row + 1) * p_reg];
-        let p0_tm1 = p_tm1[0];
-        for j in 0..(n - 1) {
-            x_row[j] = p0_tm1 - p_tm1[j + 1];
-        }
-
-        for k in 1..=lags {
-            let p_tk = &p_data[(t - k) * n..(t - k + 1) * n];
-            let p_tkm1 = &p_data[(t - k - 1) * n..(t - k) * n];
-            let offset = (n - 1) + (k - 1) * n;
+            for j in 0..(n - 1) {
+                work[j * mc + row_local] = p0_tm1 - p_tm1[j + 1];
+            }
+            for k in 1..=lags {
+                let p_tk = &p_data[(t - k) * n..(t - k + 1) * n];
+                let p_tkm1 = &p_data[(t - k - 1) * n..(t - k) * n];
+                let offset = (n - 1) + (k - 1) * n;
+                for j in 0..n {
+                    work[(offset + j) * mc + row_local] = p_tk[j] - p_tkm1[j];
+                }
+            }
+            if include_intercept {
+                work[(p_reg - 1) * mc + row_local] = 1.0;
+            }
             for j in 0..n {
-                x_row[offset + j] = p_tk[j] - p_tkm1[j];
+                work[(p_reg + j) * mc + row_local] = p_t[j] - p_tm1[j];
             }
         }
+    })?;
 
-        if include_intercept {
-            x_row[p_reg - 1] = 1.0;
+    // Scale-invariant rank check on diagonal of R_xx.
+    let mut r_diag_max = 0.0_f64;
+    for i in 0..p_reg {
+        r_diag_max = r_diag_max.max(r_global[i * width + i].abs());
+    }
+    let rank_tol = 1e-12 * r_diag_max;
+    for i in 0..p_reg {
+        let d = r_global[i * width + i];
+        if !d.is_finite() || d.abs() <= rank_tol {
+            return Err(MicrostructError::SingularMatrix {
+                context: "discovery::estimate_vecm",
+            });
         }
     }
 
-    let x_mat = Matrix::from_row_major(t_eff, p_reg, x_data)?;
-    let y_mat = Matrix::from_row_major(t_eff, n, y_data)?;
-    let b_hat = x_mat.qr_ols(&y_mat)?;
+    // Back-substitute R_xx * B = Q_x^T Y.
+    let mut b_data = vec![0.0; p_reg * n];
+    for col in 0..n {
+        for i in (0..p_reg).rev() {
+            let mut sum = r_global[i * width + p_reg + col];
+            let mut comp = 0.0;
+            for j in (i + 1)..p_reg {
+                let term = -r_global[i * width + j] * b_data[j * n + col];
+                let t = sum + term;
+                if sum.abs() >= term.abs() {
+                    comp += (sum - t) + term;
+                } else {
+                    comp += (term - t) + sum;
+                }
+                sum = t;
+            }
+            b_data[i * n + col] = (sum + comp) / r_global[i * width + i];
+        }
+    }
+    let b_hat = Matrix::from_row_major(p_reg, n, b_data)?;
 
     let mut alpha = Matrix::zeros(n, n - 1);
     for i in 0..n {
@@ -338,7 +288,67 @@ fn estimate_vecm_from_offset(
         None
     };
 
-    let (residuals, ete) = compute_residuals_and_gram(&x_mat, &b_hat, &y_mat, store_residuals)?;
+    // Exact orthogonal residual Gram matrix E^T E = R_yy^T * R_yy (zero cancellation).
+    let mut ete_data = vec![0.0; n * n];
+    for i in 0..n {
+        for j in i..n {
+            let mut sum = 0.0;
+            let mut comp = 0.0;
+            let lim = i.min(j) + 1;
+            for r in 0..lim {
+                let term = r_global[(p_reg + r) * width + p_reg + i]
+                    * r_global[(p_reg + r) * width + p_reg + j];
+                let t = sum + term;
+                if sum.abs() >= term.abs() {
+                    comp += (sum - t) + term;
+                } else {
+                    comp += (term - t) + sum;
+                }
+                sum = t;
+            }
+            let val = sum + comp;
+            ete_data[i * n + j] = val;
+            ete_data[j * n + i] = val;
+        }
+    }
+
+    // Only materialize the full T_eff x N residual matrix when requested.
+    let residuals = if store_residuals {
+        let b_t = b_hat.transpose();
+        let bt_slice = b_t.as_slice();
+        let mut res_data = vec![0.0; t_eff * n];
+        let mut x_row = vec![0.0; p_reg];
+        for row in 0..t_eff {
+            let t = lags + 1 + row;
+            let p_t = &p_data[t * n..(t + 1) * n];
+            let p_tm1 = &p_data[(t - 1) * n..t * n];
+            let p0_tm1 = p_tm1[0];
+            for j in 0..(n - 1) {
+                x_row[j] = p0_tm1 - p_tm1[j + 1];
+            }
+            for k in 1..=lags {
+                let p_tk = &p_data[(t - k) * n..(t - k + 1) * n];
+                let p_tkm1 = &p_data[(t - k - 1) * n..(t - k) * n];
+                let offset = (n - 1) + (k - 1) * n;
+                for j in 0..n {
+                    x_row[offset + j] = p_tk[j] - p_tkm1[j];
+                }
+            }
+            if include_intercept {
+                x_row[p_reg - 1] = 1.0;
+            }
+            let r_row = &mut res_data[row * n..(row + 1) * n];
+            for j in 0..n {
+                let y_j = p_t[j] - p_tm1[j];
+                let b_col = &bt_slice[j * p_reg..(j + 1) * p_reg];
+                r_row[j] = y_j - dot_unrolled4_compensated(&x_row, b_col);
+            }
+        }
+        Matrix::from_row_major(t_eff, n, res_data)?
+    } else {
+        Matrix::zeros(0, n)
+    };
+
     let tf = t_eff as f64;
     let dof = match dof_correction {
         DofCorrection::FiniteSample => (t_eff - p_reg) as f64,
@@ -349,7 +359,7 @@ fn estimate_vecm_from_offset(
     let mut omega_data = vec![0.0; n * n];
     for i in 0..n {
         for j in i..n {
-            let sym = 0.5 * (ete.get(i, j)? + ete.get(j, i)?);
+            let sym = ete_data[i * n + j];
             let v_mle = sym / tf;
             let v_dof = sym / dof;
             omega_mle_data[i * n + j] = v_mle;
@@ -395,7 +405,15 @@ pub fn estimate_vecm(
     include_intercept: bool,
     dof_correction: DofCorrection,
 ) -> Result<VecmEstimate> {
-    estimate_vecm_from_offset(prices, 0, lags, include_intercept, dof_correction, true)
+    estimate_vecm_from_offset_with_threads(
+        prices,
+        0,
+        lags,
+        include_intercept,
+        dof_correction,
+        true,
+        1,
+    )
 }
 
 /// Selects the optimal VECM lag order `K in 0..=max_lags` on a common effective sample.
@@ -407,6 +425,9 @@ pub fn select_vecm_lags(
     select_vecm_lags_with_threads(prices, selection, include_intercept, 1)
 }
 
+/// Selects the optimal VECM lag order `K in 0..=max_lags` in ONE single parallel TSQR pass
+/// using nested column ordering `[z_{t-1}, intercept?, dp_{t-1}, ..., dp_{t-max_lags}, Y_t]`,
+/// obtaining exact orthogonal residual Gram matrices `E_k^T E_k` for all `k` simultaneously.
 fn select_vecm_lags_with_threads(
     prices: &Matrix,
     selection: LagSelection,
@@ -427,7 +448,18 @@ fn select_vecm_lags_with_threads(
             detail: format!("requires at least 2 venues, got {n}"),
         });
     }
-    let p_max = (n - 1) + max_lags * n + usize::from(include_intercept);
+    let p_data = prices.as_slice();
+    for (idx, &v) in p_data.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(MicrostructError::NonFiniteValue {
+                context: "discovery::select_vecm_lags",
+                index: Some(idx),
+            });
+        }
+    }
+    let intercept_cols = usize::from(include_intercept);
+    let base_cols = (n - 1) + intercept_cols;
+    let p_max = base_cols + max_lags * n;
     let min_t = max_lags + 1 + p_max + 1;
     if prices.rows() < min_t {
         return Err(MicrostructError::InsufficientObservations {
@@ -437,7 +469,6 @@ fn select_vecm_lags_with_threads(
         });
     }
 
-    let n_cands = max_lags + 1;
     let resolved_threads = if num_threads == 0 {
         std::thread::available_parallelism()
             .map(|p| p.get())
@@ -445,69 +476,105 @@ fn select_vecm_lags_with_threads(
     } else {
         num_threads
     }
-    .min(n_cands)
     .max(1);
 
-    let eval_k = |k: usize| -> Result<(usize, f64)> {
-        let est = estimate_vecm_from_offset(
-            prices,
-            max_lags - k,
-            k,
-            include_intercept,
-            DofCorrection::Mle,
-            false,
-        )?;
-        let score = match selection {
-            LagSelection::Aic { .. } => est.aic,
-            LagSelection::Bic { .. } => est.bic,
-            LagSelection::Hqic { .. } => est.hqic,
-            LagSelection::Fixed(_) => est.bic,
-        };
-        Ok((k, score))
-    };
+    let t_eff = prices.rows() - max_lags - 1;
+    let width = p_max + n;
 
-    let scores: Vec<(usize, f64)> = if resolved_threads == 1 || prices.rows() < 2_048 || n_cands < 3
-    {
-        let mut out = Vec::with_capacity(n_cands);
-        for k in 0..=max_lags {
-            out.push(eval_k(k)?);
-        }
-        out
-    } else {
-        let ks: Vec<usize> = (0..=max_lags).collect();
-        let chunk_size = n_cands.div_ceil(resolved_threads);
-        let parts: Vec<Result<Vec<(usize, f64)>>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(resolved_threads);
-            for chunk in ks.chunks(chunk_size) {
-                handles.push(scope.spawn(move || -> Result<Vec<(usize, f64)>> {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for &k in chunk {
-                        local.push(eval_k(k)?);
-                    }
-                    Ok(local)
-                }));
+    // One single parallel TSQR pass factors all nested lag models k = 0..=max_lags at once.
+    let r_global = tsqr_upper_with_threads(t_eff, width, resolved_threads, |r0, r1, work| {
+        let mc = r1 - r0;
+        for row_local in 0..mc {
+            let row = r0 + row_local;
+            let t = max_lags + 1 + row;
+            let p_t = &p_data[t * n..(t + 1) * n];
+            let p_tm1 = &p_data[(t - 1) * n..t * n];
+            let p0_tm1 = p_tm1[0];
+
+            for j in 0..(n - 1) {
+                work[j * mc + row_local] = p0_tm1 - p_tm1[j + 1];
             }
-            handles
-                .into_iter()
-                .map(|h| match h.join() {
-                    Ok(res) => res,
-                    Err(_) => Err(MicrostructError::NumericalInstability {
-                        context: "discovery::select_vecm_lags",
-                        detail: "worker thread terminated unexpectedly".to_string(),
-                    }),
-                })
-                .collect()
-        });
-        let mut all = Vec::with_capacity(n_cands);
-        for p in parts {
-            all.extend(p?);
+            if include_intercept {
+                work[(n - 1) * mc + row_local] = 1.0;
+            }
+            for k in 1..=max_lags {
+                let p_tk = &p_data[(t - k) * n..(t - k + 1) * n];
+                let p_tkm1 = &p_data[(t - k - 1) * n..(t - k) * n];
+                let offset = base_cols + (k - 1) * n;
+                for j in 0..n {
+                    work[(offset + j) * mc + row_local] = p_tk[j] - p_tkm1[j];
+                }
+            }
+            for j in 0..n {
+                work[(p_max + j) * mc + row_local] = p_t[j] - p_tm1[j];
+            }
         }
-        all
-    };
+    })?;
 
+    let tf = t_eff as f64;
+    let ln_tf = tf.ln();
     let mut best_k = 0usize;
     let mut best_score = f64::INFINITY;
-    for (k, score) in scores {
+    let mut omega_mle_data = vec![0.0; n * n];
+    let mut chol_buf = vec![0.0; n * n];
+
+    for k in 0..=max_lags {
+        let p_k = base_cols + k * n;
+        let mut r_diag_max = 0.0_f64;
+        for i in 0..p_k {
+            r_diag_max = r_diag_max.max(r_global[i * width + i].abs());
+        }
+        let rank_tol = 1e-12 * r_diag_max;
+        for i in 0..p_k {
+            let d = r_global[i * width + i];
+            if !d.is_finite() || d.abs() <= rank_tol {
+                return Err(MicrostructError::SingularMatrix {
+                    context: "discovery::select_vecm_lags",
+                });
+            }
+        }
+
+        // Exact residual Gram matrix: E_k^T E_k = R_global[p_k..width, p_max..width]^T * itself.
+        for i in 0..n {
+            for j in i..n {
+                let mut sum = 0.0;
+                let mut comp = 0.0;
+                let row_end = (p_max + i.min(j) + 1).min(width);
+                for r in p_k..row_end {
+                    let term = r_global[r * width + p_max + i] * r_global[r * width + p_max + j];
+                    let t = sum + term;
+                    if sum.abs() >= term.abs() {
+                        comp += (sum - t) + term;
+                    } else {
+                        comp += (term - t) + sum;
+                    }
+                    sum = t;
+                }
+                let val = (sum + comp) / tf;
+                omega_mle_data[i * n + j] = val;
+                omega_mle_data[j * n + i] = val;
+            }
+        }
+        // Zero-allocation in-place Cholesky log-determinant (eliminates per-lag Matrix clone).
+        cholesky_lower_in_place_unchecked(n, &omega_mle_data, &mut chol_buf)?;
+        let mut half_log_det = 0.0;
+        for i in 0..n {
+            half_log_det += chol_buf[i * n + i].ln();
+        }
+        let log_det_mle = 2.0 * half_log_det;
+        let n_params = (n * p_k) as f64;
+        let score = match selection {
+            LagSelection::Aic { .. } => log_det_mle + 2.0 * n_params / tf,
+            LagSelection::Bic { .. } => log_det_mle + n_params * ln_tf / tf,
+            LagSelection::Hqic { .. } => {
+                if ln_tf > 0.0 {
+                    log_det_mle + 2.0 * n_params * ln_tf.ln() / tf
+                } else {
+                    log_det_mle + 2.0 * n_params / tf
+                }
+            }
+            LagSelection::Fixed(_) => log_det_mle + n_params * ln_tf / tf,
+        };
         if score < best_score || (score == best_score && k < best_k) {
             best_score = score;
             best_k = k;
@@ -623,6 +690,28 @@ pub fn estimate_price_discovery_with_threads(
     config: &PriceDiscoveryConfig,
     num_threads: usize,
 ) -> Result<PriceDiscoveryResult> {
+    estimate_price_discovery_inner(prices, venue_names, config, num_threads, true)
+}
+
+/// Estimates VECM price discovery shares without allocating or materializing the `T_eff x N`
+/// residual matrix (`result.vecm.residuals` is `0 x N`), reducing memory traffic and compute time
+/// for high-frequency series.
+pub fn estimate_price_discovery_compact_with_threads(
+    prices: &Matrix,
+    venue_names: Option<&[String]>,
+    config: &PriceDiscoveryConfig,
+    num_threads: usize,
+) -> Result<PriceDiscoveryResult> {
+    estimate_price_discovery_inner(prices, venue_names, config, num_threads, false)
+}
+
+fn estimate_price_discovery_inner(
+    prices: &Matrix,
+    venue_names: Option<&[String]>,
+    config: &PriceDiscoveryConfig,
+    num_threads: usize,
+    store_residuals: bool,
+) -> Result<PriceDiscoveryResult> {
     let n = prices.cols();
     if let Some(names) = venue_names {
         if names.len() != n {
@@ -634,17 +723,29 @@ pub fn estimate_price_discovery_with_threads(
         }
     }
 
+    let resolved_threads = if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+    } else {
+        num_threads
+    }
+    .max(1);
+
     let lags = select_vecm_lags_with_threads(
         prices,
         config.lag_selection,
         config.include_intercept,
-        num_threads,
+        resolved_threads,
     )?;
-    let vecm = estimate_vecm(
+    let vecm = estimate_vecm_from_offset_with_threads(
         prices,
+        0,
         lags,
         config.include_intercept,
         config.dof_correction,
+        store_residuals,
+        resolved_threads,
     )?;
 
     // 1. Left null vector alpha_perp of alpha (N x (N - 1)).
@@ -712,15 +813,6 @@ pub fn estimate_price_discovery_with_threads(
     let mut acc = PermAccum::new(n);
     let exact_permutations = n <= config.max_exact_permutation_venues;
     let omega_slice = vecm.omega.as_slice();
-
-    let resolved_threads = if num_threads == 0 {
-        std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(1)
-    } else {
-        num_threads
-    }
-    .max(1);
 
     if exact_permutations {
         if n >= 6 && resolved_threads > 1 {

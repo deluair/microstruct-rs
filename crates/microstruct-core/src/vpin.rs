@@ -155,14 +155,14 @@ impl BvcEvaluator {
     }
 }
 
-fn eval_bvc_batch(
-    dps: &[f64],
+fn eval_bvc_in_place(
+    buf: &mut [f64],
     inv_sigma: f64,
     dist: BvcDistribution,
     num_threads: usize,
-) -> Result<Vec<f64>> {
+) -> Result<()> {
     let eval = BvcEvaluator::new(dist)?;
-    let n = dps.len();
+    let n = buf.len();
     let n_threads = if num_threads == 0 {
         std::thread::available_parallelism()
             .map(|p| p.get())
@@ -172,28 +172,25 @@ fn eval_bvc_batch(
     }
     .max(1);
 
-    // Parallelize large batches (especially Student-t continued fractions) via std::thread::scope.
     let min_parallel = match dist {
         BvcDistribution::Normal => 65_536,
         BvcDistribution::StudentT { .. } => 4_096,
     };
     if n_threads == 1 || n < min_parallel {
-        let mut probs = Vec::with_capacity(n);
-        for &dp in dps {
-            probs.push(eval.eval(dp * inv_sigma)?);
+        for slot in buf.iter_mut() {
+            *slot = eval.eval(*slot * inv_sigma)?;
         }
-        return Ok(probs);
+        return Ok(());
     }
 
-    let mut probs = vec![0.0; n];
     let chunk_size = n.div_ceil(n_threads);
     let eval_ref = &eval;
     std::thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::with_capacity(n_threads);
-        for (dp_chunk, out_chunk) in dps.chunks(chunk_size).zip(probs.chunks_mut(chunk_size)) {
+        for chunk in buf.chunks_mut(chunk_size) {
             handles.push(scope.spawn(move || -> Result<()> {
-                for (&dp, slot) in dp_chunk.iter().zip(out_chunk.iter_mut()) {
-                    *slot = eval_ref.eval(dp * inv_sigma)?;
+                for slot in chunk.iter_mut() {
+                    *slot = eval_ref.eval(*slot * inv_sigma)?;
                 }
                 Ok(())
             }));
@@ -203,14 +200,24 @@ fn eval_bvc_batch(
                 Ok(res) => res?,
                 Err(_) => {
                     return Err(MicrostructError::NumericalInstability {
-                        context: "vpin::eval_bvc_batch",
+                        context: "vpin::eval_bvc_in_place",
                         detail: "worker thread terminated unexpectedly".to_string(),
                     });
                 }
             }
         }
         Ok(())
-    })?;
+    })
+}
+
+fn eval_bvc_batch(
+    dps: &[f64],
+    inv_sigma: f64,
+    dist: BvcDistribution,
+    num_threads: usize,
+) -> Result<Vec<f64>> {
+    let mut probs = dps.to_vec();
+    eval_bvc_in_place(&mut probs, inv_sigma, dist, num_threads)?;
     Ok(probs)
 }
 
@@ -464,6 +471,267 @@ fn bucket_prob_stream(
     }
 
     (buckets, curr_vol)
+}
+
+fn bucket_prob_stream_soa(
+    closes: &[f64],
+    volumes: &[f64],
+    bar_offset: usize,
+    p_buys: &[f64],
+    bucket_volume: f64,
+) -> (Vec<VolumeBucket>, f64) {
+    let mut buckets = Vec::with_capacity(256);
+    let mut curr_buy = 0.0;
+    let mut curr_sell = 0.0;
+    let mut curr_vol = 0.0;
+    let tol = 1e-12 * bucket_volume;
+
+    for (idx, &p_buy) in p_buys.iter().enumerate() {
+        let orig_bar_idx = idx + bar_offset;
+        let bar_total = volumes[orig_bar_idx];
+        if bar_total <= 0.0 {
+            continue;
+        }
+        let buy_frac = p_buy;
+        let sell_frac = 1.0 - p_buy;
+        let close = closes[orig_bar_idx];
+
+        let mut rem = bar_total;
+        while rem > 0.0 {
+            let need = bucket_volume - curr_vol;
+            if rem < need - tol {
+                curr_buy += rem * buy_frac;
+                curr_sell += rem * sell_frac;
+                curr_vol += rem;
+                break;
+            } else {
+                let exact_match = (rem - need).abs() <= tol;
+                let take = if exact_match { rem } else { need };
+                let b_final = curr_buy + take * buy_frac;
+                let s_final = curr_sell + take * sell_frac;
+                let total_final = b_final + s_final;
+                buckets.push(VolumeBucket {
+                    bucket_index: buckets.len(),
+                    buy_volume: b_final,
+                    sell_volume: s_final,
+                    total_volume: total_final,
+                    order_imbalance: (b_final - s_final).abs(),
+                    close_price: close,
+                    end_bar_index: orig_bar_idx,
+                });
+                curr_buy = 0.0;
+                curr_sell = 0.0;
+                curr_vol = 0.0;
+                if exact_match {
+                    break;
+                }
+                rem -= need;
+            }
+        }
+    }
+
+    (buckets, curr_vol)
+}
+
+/// Estimates VPIN directly over contiguous SoA price/volume slices with in-place BVC evaluation,
+/// eliminating `OhlcvBar` packing and duplicate probability vector allocations.
+pub fn estimate_vpin_from_soa_with_threads(
+    opens: &[f64],
+    closes: &[f64],
+    volumes: &[f64],
+    taker_buy: Option<&[f64]>,
+    config: &VpinConfig,
+    num_threads: usize,
+) -> Result<VpinResult> {
+    const CTX: &str = "vpin::estimate_vpin_from_soa_with_threads";
+    let n = closes.len();
+    if opens.len() != n || volumes.len() != n {
+        return Err(MicrostructError::DimensionMismatch {
+            expected: format!("equal lengths ({n})"),
+            actual: format!(
+                "opens={}, closes={n}, volumes={}",
+                opens.len(),
+                volumes.len()
+            ),
+            context: CTX,
+        });
+    }
+    if !config.bucket_volume.is_finite() || config.bucket_volume <= 0.0 {
+        return Err(MicrostructError::InvalidInput {
+            context: CTX,
+            detail: format!(
+                "bucket_volume must be finite and > 0, got {}",
+                config.bucket_volume
+            ),
+        });
+    }
+    if config.window_buckets == 0 {
+        return Err(MicrostructError::InvalidInput {
+            context: CTX,
+            detail: "window_buckets must be >= 1".to_string(),
+        });
+    }
+    if let BvcDistribution::StudentT { df } = config.distribution {
+        if !df.is_finite() || df <= 0.0 {
+            return Err(MicrostructError::InvalidInput {
+                context: CTX,
+                detail: format!("Student-t df must be finite and > 0, got {df}"),
+            });
+        }
+    }
+    if let Some(s) = config.sigma_override {
+        if !s.is_finite() || s <= 0.0 {
+            return Err(MicrostructError::InvalidInput {
+                context: CTX,
+                detail: format!("sigma_override must be finite and > 0, got {s}"),
+            });
+        }
+    }
+    if n == 0 {
+        return Err(MicrostructError::InsufficientObservations {
+            required: 1,
+            actual: 0,
+            context: CTX,
+        });
+    }
+    for i in 0..n {
+        if !opens[i].is_finite() || !closes[i].is_finite() || !volumes[i].is_finite() {
+            return Err(MicrostructError::NonFiniteValue {
+                context: CTX,
+                index: Some(i),
+            });
+        }
+        if opens[i] <= 0.0 || closes[i] <= 0.0 || volumes[i] < 0.0 {
+            return Err(MicrostructError::InvalidInput {
+                context: CTX,
+                detail: format!("invalid OHLCV value at bar {i}"),
+            });
+        }
+    }
+
+    if matches!(config.bvc_mode, BvcMode::ExactSignedVolume) {
+        let tb = taker_buy.ok_or_else(|| MicrostructError::InvalidInput {
+            context: CTX,
+            detail: "missing taker_buy_volume slice in ExactSignedVolume mode".to_string(),
+        })?;
+        if tb.len() != n {
+            return Err(MicrostructError::DimensionMismatch {
+                expected: format!("length {n}"),
+                actual: format!("length {}", tb.len()),
+                context: CTX,
+            });
+        }
+        let mut buys = Vec::with_capacity(n);
+        let mut sells = Vec::with_capacity(n);
+        for i in 0..n {
+            if !tb[i].is_finite() {
+                return Err(MicrostructError::NonFiniteValue {
+                    context: CTX,
+                    index: Some(i),
+                });
+            }
+            if tb[i] < 0.0 || tb[i] > volumes[i] * (1.0 + 1e-9) + 1e-12 {
+                return Err(MicrostructError::InvalidInput {
+                    context: CTX,
+                    detail: format!("taker_buy_volume ({}) out of range at bar {i}", tb[i]),
+                });
+            }
+            let bc = tb[i].min(volumes[i]);
+            buys.push(bc);
+            sells.push((volumes[i] - bc).max(0.0));
+        }
+        return estimate_vpin_from_signed_volume(
+            &buys,
+            &sells,
+            closes,
+            config.bucket_volume,
+            config.window_buckets,
+        );
+    }
+
+    if !matches!(config.bvc_mode, BvcMode::TimeBar) {
+        let mut bars = Vec::with_capacity(n);
+        for i in 0..n {
+            bars.push(OhlcvBar {
+                timestamp: String::new(),
+                open: opens[i],
+                high: opens[i].max(closes[i]),
+                low: opens[i].min(closes[i]),
+                close: closes[i],
+                volume: volumes[i],
+                taker_buy_volume: taker_buy.map(|t| t[i]),
+            });
+        }
+        return estimate_vpin_with_threads(&bars, config, num_threads);
+    }
+
+    let (mut buf, bar_offset): (Vec<f64>, usize) = match config.price_change_mode {
+        BvcPriceChangeMode::CloseToClose => {
+            let req = if config.sigma_override.is_none() {
+                3
+            } else {
+                2
+            };
+            if n < req {
+                return Err(MicrostructError::InsufficientObservations {
+                    required: req,
+                    actual: n,
+                    context: CTX,
+                });
+            }
+            let mut d = Vec::with_capacity(n - 1);
+            for i in 1..n {
+                d.push(closes[i] - closes[i - 1]);
+            }
+            (d, 1)
+        }
+        BvcPriceChangeMode::OpenToClose => {
+            let req = if config.sigma_override.is_none() {
+                2
+            } else {
+                1
+            };
+            if n < req {
+                return Err(MicrostructError::InsufficientObservations {
+                    required: req,
+                    actual: n,
+                    context: CTX,
+                });
+            }
+            let mut d = Vec::with_capacity(n);
+            for i in 0..n {
+                d.push(closes[i] - opens[i]);
+            }
+            (d, 0)
+        }
+    };
+
+    let sigma_dp = match config.sigma_override {
+        Some(s) => s,
+        None => {
+            let (_, var) = welford_mean_var(&buf, 1)?;
+            let sd = var.sqrt();
+            if sd <= 0.0 || !sd.is_finite() {
+                return Err(MicrostructError::DegenerateData {
+                    context: CTX,
+                    detail: "price changes have zero variance; cannot standardize BVC".to_string(),
+                });
+            }
+            sd
+        }
+    };
+
+    eval_bvc_in_place(&mut buf, 1.0 / sigma_dp, config.distribution, num_threads)?;
+    let (buckets, trailing) =
+        bucket_prob_stream_soa(closes, volumes, bar_offset, &buf, config.bucket_volume);
+    finalize_vpin_from_buckets(
+        buckets,
+        config.bucket_volume,
+        config.window_buckets,
+        sigma_dp,
+        n,
+        trailing,
+    )
 }
 
 /// Estimates VPIN from time-ordered OHLCV bars using Bulk Volume Classification or exact taker volume.
